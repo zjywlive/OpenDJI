@@ -57,6 +57,19 @@ class RecordingTests(unittest.TestCase):
         self.assertNotIn("重新观测到同步场", html)
         self.assertEqual(html.count("0.200 s<br><small>00000200.status</small>"), 2)
 
+    def test_partial_sync_history(self):
+        # Same observations as test_history in test_analog_menu.c.
+        self.publish("video_live=0")
+        samples = self.session({100: "video_live=1\ncanvas_age_ms=12",
+                                200: "video_age_ms=249\ncanvas_age_ms=250",
+                                300: "video_live=1\ncanvas_age_ms=10",
+                                400: "video_live=0",
+                                500: "video_age_ms=0\ncanvas_age_ms=1",
+                                600: "video_live=1",
+                                700: "video_age_ms=1\ncanvas_age_ms=251"})
+        self.assertEqual([kind for _, kind, _ in report.events(samples)],
+                         ["画布停更", "画布恢复", "掉线", "同步恢复"])
+
     def test_unchanged_file_goes_stale(self):
         data = "video_age_ms=15\ncanvas_age_ms=10"
         self.publish(data)

@@ -307,6 +307,25 @@ static void test_history(void)
     SAMPLE(ok, 5000, 21, 0);
     SAMPLE(waiting, 6000, 22, 0);
     CHECK(h.bins[29].state == AM_H_WAIT && !h.bins[29].losses, "explicit never is a fresh start");
+    /* Same partial snapshots as test_record_status.py, before normalization. */
+    SAMPLE("video_live=0\n", 7000, 23, 0);
+    SAMPLE("video_live=1\ncanvas_age_ms=12\n", 7100, 24, 0);
+    SAMPLE("video_age_ms=249\ncanvas_age_ms=250\n", 7200, 25, 300);
+    SAMPLE("video_live=1\ncanvas_age_ms=10\n", 7300, 26, 0);
+    SAMPLE("video_live=0\n", 7400, 27, 0);
+    SAMPLE("video_age_ms=0\ncanvas_age_ms=1\n", 7500, 28, 0);
+    CHECK(!h.bins[29].outages && h.bins[29].stalls == 1 && h.bins[29].losses == 1 &&
+          h.bins[29].resumes == 2, "either field age or live flag establishes snapshot sync");
+    SAMPLE("video_live=1\n", 8000, 29, 0);
+    SAMPLE("video_age_ms=1\ncanvas_age_ms=251\n", 8100, 30, 0);
+    CHECK(!h.bins[29].outages && !h.bins[29].stalls, "missing canvas breaks stall evidence");
+    SAMPLE("video_live=bad\nvideo_age_ms=1\n", 9000, 31, 0);
+    CHECK(h.previous == AM_H_DATA, "malformed flag cannot fall back to field age");
+    SAMPLE("video_live=0\nvideo_age_ms=1\n", 9100, 32, 0);
+    CHECK(h.previous == AM_H_DATA, "conflicting sync metrics are unavailable");
+    SAMPLE("canvas_age_ms=1\n", 9200, 33, 0);
+    CHECK(h.bins[29].outages == 1 && !h.bins[29].losses && !h.had_sync,
+          "invalid, conflicting or absent sync evidence breaks continuity");
     #undef SAMPLE
 }
 

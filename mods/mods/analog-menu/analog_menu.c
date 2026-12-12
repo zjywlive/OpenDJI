@@ -140,6 +140,7 @@ typedef struct {
 enum { AM_AGE_NEVER = -2 }; /* distinguish explicit -1 on the wire from missing */
 typedef struct {
     int live, sticky, cvbs, field_hz, canvas_hz, age_ms, canvas_age_ms, max_gap_ms;
+    int sync_at_write; /* History only. A flag alone cannot date the current picture. */
     int ant_switches, lane, quality0, quality1, low_latency;
 } am_rx_metrics_t;
 
@@ -780,7 +781,7 @@ static am_rx_metrics_t am_rx_parse(const char *text)
 {
     char latency[16] = "";
     am_get_str(text, "latency", latency, sizeof latency);
-    return (am_rx_metrics_t){
+    am_rx_metrics_t rx = {
         .live = am_metric(text, "video_live", 1),
         .sticky = am_metric(text, "video_sticky", 1),
         .cvbs = am_metric(text, "cvbs", 1),
@@ -795,6 +796,17 @@ static am_rx_metrics_t am_rx_parse(const char *text)
         .quality1 = am_metric(text, "quality1", 100),
         .low_latency = !strcmp(latency, "low") ? 1 : !strcmp(latency, "normal") ? 0 : -1,
     };
+    /* As in receiver_report.py, accept either source metric. Never fill
+     * in a malformed value or resolve a contradiction by guessing. */
+    rx.sync_at_write = rx.live;
+    if (rx.age_ms != -1) {
+        int fresh = rx.age_ms >= 0 && rx.age_ms < 250;
+        if (!am_find_key(text, "video_live")) rx.sync_at_write = fresh;
+        else if (rx.live != fresh) rx.sync_at_write = -1;
+    } else if (am_find_key(text, "video_age_ms")) {
+        rx.sync_at_write = -1;
+    }
+    return rx;
 }
 
 /* Bound the seconds before converting to milliseconds, even for old files. */
@@ -902,8 +914,7 @@ static void am_history_sample(am_history_t *h, const am_status_t *st, long ms,
     int prev = h->previous;
     am_history_bin_t *bin = &h->bins[AM_HISTORY_SECONDS - 1];
     int state;
-    if (elapsed < 0 || elapsed > 2000 || rx->live < 0 || rx->age_ms == -1 ||
-        (rx->age_ms >= 0 && rx->age_ms < 250 + elapsed) != rx->live) {
+    if (elapsed < 0 || elapsed > 2000 || rx->sync_at_write < 0) {
         state = AM_H_DATA;
         bin->outages += prev != AM_H_DATA;
         h->had_sync = 0;
@@ -911,7 +922,7 @@ static void am_history_sample(am_history_t *h, const am_status_t *st, long ms,
         if (prev && prev != AM_H_DATA && h->modified.tv_sec == modified.tv_sec &&
             h->modified.tv_nsec == modified.tv_nsec) return;
         h->modified = modified;
-        if (!rx->live) {
+        if (!rx->sync_at_write) {
             if (rx->age_ms == AM_AGE_NEVER) h->had_sync = 0;
             state = h->had_sync ? AM_H_LOSS : AM_H_WAIT;
             bin->losses += state == AM_H_LOSS && prev != AM_H_LOSS;

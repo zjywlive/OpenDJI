@@ -58,6 +58,11 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   counts returns directly from either state to fresh video. NO DATA counts
   runs of missing, stale or unusable receiver readings, including an
   unavailable first sample. They break continuity for signal events.
+  History uses either `video_live` or `video_age_ms` at the time of writing.
+  Malformed or conflicting sync readings count as unavailable. A missing
+  canvas age cannot establish a stall. The current video indicator still
+  requires evidence of freshness. The offline report covers the full
+  recording and lists sync and canvas recoveries separately.
   Reopening the menu or seeing uptime fall clears history. The menu
   samples every 100 ms in Stats and every second on other pages. Repeated
   reads with the same file timestamp do not add signal events. Short
