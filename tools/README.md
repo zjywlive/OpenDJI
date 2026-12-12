@@ -20,7 +20,14 @@ It does not build firmware, contact devices or read real backups.
 NumPy enables the latency suite. FFmpeg adds AVI decoding, and FFmpeg plus
 ffprobe enable the latency video integration test. Missing optional checks
 print `SKIP`. Any failed suite prints `FAIL` and makes the runner exit nonzero
-after the remaining suites run. The summary counts only suites that ran.
+after the remaining suites run. The summary counts attempted suites.
+
+Run `python3 -B tools/test_host.py --mirror` to also require the mirror unit
+tests and end-to-end self-test. They use synthetic frames and temporary files,
+bind ephemeral ports on `127.0.0.1` and bypass HTTP proxies. This suite needs
+Pillow in the runner's Python environment and FFmpeg with libx264 on `PATH`.
+The mirror subprocesses ignore `PYTHONPATH`. Missing prerequisites or a failed
+check make the suite fail. Without `--mirror` the runner starts no mirror server.
 
 ## Layout
 
