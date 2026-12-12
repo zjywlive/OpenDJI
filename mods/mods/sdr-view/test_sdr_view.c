@@ -96,6 +96,43 @@ int main(void)
         assert(sv_surfaces_differ(a, 0, b, 0) == 0);
     }
 
+    /* --- shared-memory canvas seqlock (POC 1.6) --- */
+    {
+        static odji_canvas_shm_t shm;
+        memset(&shm, 0, sizeof shm);
+
+        odji_canvas_shm_t snap;
+        /* idle: seq 0 (even) but magic unset -> reader still accepts the frame
+         * snap; the validator (magic/w/h) is sv_validate_canvas's job. */
+        uint32_t px[ODJI_CANVAS_PIXELS];
+        memset(px, 0x11, sizeof px);
+        odji_canvas_shm_publish(&shm, 1u, 5805u, -42, 0x08u, 99u, px);
+        assert(odji_canvas_shm_read(&shm, &snap, 3) == 0);
+        assert(snap.hdr.magic == ODJI_CANVAS_MAGIC);
+        assert(snap.hdr.mode == 1u && snap.hdr.freq_mhz == 5805u);
+        assert(snap.hdr.signal_db == -42 && snap.hdr.ant_sel == 0x08u);
+        assert(snap.hdr.seq % 2u == 0u);
+        assert(snap.pixels[0] == px[0] && snap.pixels[ODJI_CANVAS_PIXELS - 1] == px[ODJI_CANVAS_PIXELS - 1]);
+
+        /* second publish replaces the frame and keeps evens monotonic */
+        memset(px, 0x22, sizeof px);
+        uint32_t first_seq = shm.hdr.seq;
+        odji_canvas_shm_publish(&shm, 1u, 5866u, -51, 0x04u, 80u, px);
+        assert(shm.hdr.seq > first_seq);
+        assert(odji_canvas_shm_read(&shm, &snap, 3) == 0);
+        assert(snap.hdr.freq_mhz == 5866u && snap.pixels[5] == 0x22222222u);
+
+        /* torn frame: writer left seq odd -> reader must refuse */
+        shm.hdr.seq |= 1u;
+        assert(odji_canvas_shm_read(&shm, &snap, 3) == -1);
+
+        /* legacy compatibility: reserved[0]=0 means the old atomic-rename .bin
+         * producer; odji_canvas_shm_read is only used on the shm path, but the
+         * layout must stay identical to what sv_validate_canvas checks. */
+        _Static_assert(sizeof(sv_canvas_hdr_t) == sizeof(odji_canvas_hdr_t),
+                       "hdr layouts diverged");
+    }
+
     printf("sdr-view host test: PASS\n");
     return 0;
 }

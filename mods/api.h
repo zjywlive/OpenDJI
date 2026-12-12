@@ -33,9 +33,8 @@ extern "C" {
  * built against a different API version. */
 #define ODJI_MOD_API_VERSION 1
 
-/* Menu callback: invoked by the host UI when the user activates the mod's
- * menu entry. PLACEHOLDER — the in-goggles menu bridge is not implemented yet;
- * mods should treat registration as best-effort and work without it. */
+/* Menu callback: invoked by the loader's menu bridge when the user activates
+ * a command bound to this mod (see odji_menu_register below). */
 typedef void (*odji_menu_cb)(void *user_data);
 
 typedef struct odji_mod {
@@ -51,9 +50,10 @@ typedef struct odji_mod {
     /* Optional, called from the loader destructor on clean shutdown. */
     void (*exit)(void);
 
-    /* Optional menu hook (placeholder). Return 0 if the entry was accepted.
-     * The loader passes its own registration function; until the menu
-     * bridge lands this may simply log and return 0. */
+    /* Optional. Called once by the loader after init() succeeds, as a "the
+     * menu bridge is live, bind your commands now" poke (label = mod name).
+     * A mod that handles a menu command calls odji_menu_register() (below)
+     * from here or from init(). Return 0 on success. May be NULL. */
     int  (*register_menu)(const char *label, odji_menu_cb cb, void *user_data);
 } odji_mod_t;
 
@@ -97,6 +97,32 @@ static inline void odji_health_frame(void) {
     static odji_health_frame_fn fn;
     if (!fn) *(void **)(&fn) = dlsym(RTLD_DEFAULT, "odji_health_signal");
     if (fn) fn();
+}
+
+/* --- Menu bridge registration (our own code) -----------------------------
+ *
+ * The loader runs an on-device dispatcher that consumes the injected ODJI
+ * sidebar row's command file (<state>/menu.cmd) and applies the action
+ * locally — the host-side mods/host/menu_actions.py poller is no longer
+ * required. A mod binds a command to its own callback with this helper; the
+ * dispatcher then invokes the callback when that command arrives (a bound
+ * command overrides the built-in of the same name).
+ *
+ * The real implementation (odji_menu_register_impl) is exported by the loader;
+ * resolve it lazily and no-op (return -1) if the loader is absent, e.g. a
+ * standalone preload or a host test that does not link the bridge. Returns 0
+ * on success. Safe to call from init() or register_menu(). */
+typedef int (*odji_menu_register_fn)(const char *cmd, odji_menu_cb cb,
+                                     void *user_data);
+static inline int odji_menu_register(const char *cmd, odji_menu_cb cb,
+                                     void *user_data) {
+    static odji_menu_register_fn fn;
+    static int resolved;
+    if (!resolved) {
+        *(void **)(&fn) = dlsym(RTLD_DEFAULT, "odji_menu_register_impl");
+        resolved = 1;
+    }
+    return fn ? fn(cmd, cb, user_data) : -1;
 }
 
 #ifdef __cplusplus

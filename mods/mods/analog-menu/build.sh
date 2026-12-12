@@ -10,7 +10,9 @@ if command -v aarch64-linux-android28-clang >/dev/null 2>&1; then
 elif docker image inspect opendji-mods-builder >/dev/null 2>&1; then
     MODS_DIR="$(cd ../.. && pwd)"
     OUT_DIR="$(cd "$OUT" && pwd)"
-    docker run --rm -v "$MODS_DIR":/src -v "$OUT_DIR":/out opendji-mods-builder \
+    docker run --rm -v "$MODS_DIR":/src \
+        -v "$MODS_DIR/../sdr/canvas_shm.h":/sdr/canvas_shm.h:ro \
+        -v "$OUT_DIR":/out opendji-mods-builder \
         sh -c 'aarch64-linux-android28-clang -O2 -Wall -Wextra -fPIC \
                -fvisibility=hidden -I/src -shared \
                -o /out/mod_analog_menu.so \

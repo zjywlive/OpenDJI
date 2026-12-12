@@ -19,7 +19,7 @@
  * /data/local/tmp/odji/analog.cmd and reads /data/local/tmp/odji/analog.status.
  * It never touches RF itself.
  *
- * Controls: raw 5-way + BACK, read directly from /dev/input/event0/event3.
+ * Controls: raw 5-way + BACK, read directly from /dev/input/event0/event2/event3.
  *   left/right  blade/tab (menu) or value (editing)
  *   up/down     row / channel panel cursor
  *   center      open/edit/apply
@@ -48,12 +48,14 @@
 #include <sys/syscall.h>
 
 #include "api.h"
+#include "../../../sdr/canvas_shm.h"
 
 #define AM_FRAME_W 1920
 #define AM_FRAME_H 1080
 #define AM_MAX_SURF 8
 
 #define AM_DIR        "/data/local/tmp/odji"
+#define AM_VIDEO_ON   AM_DIR "/video-on"
 #define AM_FLAG_ON    AM_DIR "/analog-on"
 #define AM_FLAG_TOUCH AM_DIR "/analog-touch"
 #define AM_FLAG_OVERLAY AM_DIR "/overlay-on"
@@ -367,6 +369,14 @@ static const am_glyph_t AM_GLYPHS[] = {
     {'<', {0x02,0x04,0x08,0x10,0x08,0x04,0x02}},
     {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
     {'*', {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00}},
+    {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}},
+    {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
+    {',', {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}},
+    {'^', {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}},
+    {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}},
+    {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+    {'?', {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}},
+    {'\'', {0x04,0x04,0x08,0x00,0x00,0x00,0x00}},
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
 
@@ -444,6 +454,15 @@ static void am_text(uint32_t *fb, int stride, int x, int y, const char *s,
 static int am_text_w(const char *s, int scale)
 {
     return (int)strlen(s) * 6 * scale;
+}
+
+/* Largest scale <= want at which s fits in maxw pixels (never below 1), so
+ * long status/help text stays inside the panel on any theme. */
+static int am_fit_scale(const char *s, int want, int maxw)
+{
+    int sc = want;
+    while (sc > 1 && am_text_w(s, sc) > maxw) sc--;
+    return sc;
 }
 
 /* ------------------------------------------------------------ images ---- */
@@ -658,7 +677,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->aspect = am_clampi(s->aspect, 0, 2);
     s->mirror = am_clampi(s->mirror, 0, 1);
     s->flip = am_clampi(s->flip, 0, 1);
-    s->antenna = am_clampi(s->antenna, 0, 22);
+    s->antenna = am_clampi(s->antenna, 0, 23);
     s->route = am_clampi(s->route, 0, 4);
     s->gain = am_clampi(s->gain, 0, 10);
     s->preset_slot = am_clampi(s->preset_slot, 0, 2);
@@ -935,7 +954,7 @@ static am_rowdesc_t am_row_desc(int id)
     case R_DVR_GALLERY: return (am_rowdesc_t){"GALLERY", "Open the recording gallery (backend).", 1};
     case R_STARTUP: return (am_rowdesc_t){"START-UP", "Start in digital always, or remember the last mode.", 0};
     case R_ABOUT: return (am_rowdesc_t){"ABOUT", "ODJI Analog menu, MIT. UX inspired by fpvOS/AnalogAscention (GPL, ideas only).", 2};
-    case R_BACKEND: return (am_rowdesc_t){"BACKEND", "Status of the SDR backend (die, link, signal).", 2};
+    case R_BACKEND: return (am_rowdesc_t){"BACKEND", "Status of the SDR backend (radio, link, signal).", 2};
     case R_MODS: return (am_rowdesc_t){"MODS", "Show the loaded mods and versions.", 1};
     case R_STATS: return (am_rowdesc_t){"STATS", "Open the live stats page.", 1};
     case R_DIAG: return (am_rowdesc_t){"DIAGNOSTIC CAPTURE", "Save 1 s of raw SDR data + state for a bug report.", 1};
@@ -957,7 +976,7 @@ static am_rowdesc_t am_row_desc(int id)
     case R_PRESET_SAVE: return (am_rowdesc_t){"SAVE PRESET", "Keep the picture settings in the chosen slot.", 1};
     case R_PRESET_LOAD: return (am_rowdesc_t){"LOAD PRESET", "Restore the picture settings from the slot.", 1};
     case R_RESET: return (am_rowdesc_t){"RESET PICTURE", "Put the picture settings back to defaults.", 1};
-    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO scans all chains; ANT2/ANT3/RX0/RX1 fix one (RX0/RX1 = G3). Every 2-chain pair is available as MIMOxx (capture both), DIVxx (pick the stronger lane) and COMBINExx (phase-aligned sum); xx = 01/02/03/12/13/23.", 0};
+    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO scans all chains; ANT2/ANT3/RX0/RX1 fix one (RX0/RX1 = G3). Every 2-chain pair is available as MIMOxx (capture both), DIVxx (pick the stronger lane) and COMBINExx (phase-aligned sum); xx = 01/02/03/12/13/23. MRC weights ANT2+3 on HOST16.", 0};
     case R_ROUTE: return (am_rowdesc_t){"DEMOD ROUTE", "HOST16 = raw I/Q to E3T, HOST8 = int8 I/Q, AP8 = on-AP FM-S8, RAW = capture only.", 0};
     case R_GAIN: return (am_rowdesc_t){"GAIN", "AUTO, or 1-10 for very close transmitters.", 0};
     case R_BANNER: return (am_rowdesc_t){"BANNER", "OFF, BRIEF (4 s after a change) or ALWAYS.", 0};
@@ -988,11 +1007,11 @@ static const int AM_TAB_GOGGLE[][9] = {
 };
 static const char *const AM_TAB_GOGGLE_NAMES[] = {"DISPLAY", "DVR", "SYSTEM"};
 
-static const int AM_TAB_ANALOG[][10] = {
+static const int AM_TAB_ANALOG[][11] = {
     {R_MODE, R_BAND, R_CHANNEL, R_FREQ, R_FINE, R_SEARCH, R_SEARCH_BANDS,
      R_STANDARD, -1},
     {R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
-     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET},
+     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET, -1},
     {R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
      R_SIGNAL_DETAILS, -1},
     {R_BACK_DIGITAL, R_STARTUP, R_DIAG, -1},
@@ -1132,7 +1151,7 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
     case R_BACKEND: {
         int sok = access(AM_STATUS, R_OK) == 0;
         int cok = access(AM_CMD_FILE, W_OK) == 0;
-        snprintf(buf, n, "%s  DIE %s",
+        snprintf(buf, n, "%s  RADIO %s",
                  sok ? (cok ? "READY" : "NO CMD") : "NO STATUS", st->die);
         return 2;
     }
@@ -1176,7 +1195,7 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
             "MIMO02", "DIV02", "COMBINE02",
             "MIMO03", "DIV03", "COMBINE03",
             "MIMO12", "DIV12", "COMBINE12",
-            "MIMO13", "DIV13", "COMBINE13"
+            "MIMO13", "DIV13", "COMBINE13", "MRC"
         };
         snprintf(buf, n, "%s", v[s->antenna]);
         return 0;
@@ -1244,21 +1263,27 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
     char buf[96];
     am_rect(fb, stride, x, y, w, 1, t->line);
     if (!st->link) {
-        snprintf(buf, sizeof buf, "NO LINK   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "NO LINK   RADIO %s   TEMP %d C",
                  st->die, st->temp_c);
-        am_text(fb, stride, x + 4, y + 8, buf, 1, t->quiet);
+        int sc = am_fit_scale(buf, t->font_scale, w - 8);
+        am_text(fb, stride, x + 4, y + 8, "NO LINK", sc, t->accent);
+        am_text(fb, stride, x + 4 + am_text_w("NO LINK   ", sc), y + 8,
+                buf + strlen("NO LINK   "), sc, t->quiet);
         return;
     }
     if (s->signal_readout == 0)
-        snprintf(buf, sizeof buf, "LINK %s   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "LINK %s   RADIO %s   TEMP %d C",
                  st->link ? "UP" : "-", st->die, st->temp_c);
     else
-        snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   DIE %s   TEMP %d C",
+        snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   RADIO %s   TEMP %d C",
                  st->link ? "UP" : "-", st->signal_db, st->die, st->temp_c);
-    am_text(fb, stride, x + 4, y + 8, buf, 1, t->quiet);
+    /* leave room on the right for the REC marker and the signal bars */
+    int ssc = am_fit_scale(buf, t->font_scale,
+                           w - 100 - am_text_w("REC", t->font_scale));
+    am_text(fb, stride, x + 4, y + 8, buf, ssc, t->quiet);
     if (st->recording)
-        am_text(fb, stride, x + w - 70 - am_text_w("REC", 1) - 14, y + 8,
-                "REC", 1, t->accent);
+        am_text(fb, stride, x + w - 70 - am_text_w("REC", ssc) - 14,
+                y + 8, "REC", ssc, t->accent);
     if (s->signal_readout != 1)
         am_draw_bars(fb, stride, x + w - 70, y + 4, st->signal_db, t->accent,
                      t->line);
@@ -1331,7 +1356,7 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
     char buf[128];
     am_text(fb, stride, x + 28, ry, "LIVE STATS", sc + 1, t->text);
     ry += 50;
-    const char *labels[] = {"LINK", "SIGNAL", "DIE", "TEMP", "FRAMES",
+    const char *labels[] = {"LINK", "SIGNAL", "RADIO", "TEMP", "FRAMES",
                             "UPTIME", "MODE", "DVR"};
     for (int i = 0; i < 8; i++) {
         switch (i) {
@@ -1670,21 +1695,23 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
         long left = (ui->trial_deadline - now_ms) / 1000;
         snprintf(line, sizeof line, "TRIAL: KEEP WITH OK, ELSE REVERT IN %ld S",
                  left > 0 ? left : 0);
-        am_text(fb, stride, x + 32, y + h - 78, line, sc, t->accent);
+        am_text(fb, stride, x + 32, y + h - 78, line, am_fit_scale(line, sc, w - 64), t->accent);
     } else if (ui->pending && hid >= 0) {
         char oldv[64], newv[64];
         am_row_value(hid, &ui->backup, st, oldv, sizeof oldv);
         am_row_value(hid, s, st, newv, sizeof newv);
         snprintf(line, sizeof line,
                  "PENDING: %s -> %s. OK SENDS IT, BACK UNDOES", oldv, newv);
-        am_text(fb, stride, x + 32, y + h - 78, line, sc, t->accent);
+        am_text(fb, stride, x + 32, y + h - 78, line, am_fit_scale(line, sc, w - 64), t->accent);
     } else {
-        am_text(fb, stride, x + 32, y + h - 78, help, sc, t->quiet);
+        am_text(fb, stride, x + 32, y + h - 78, help, am_fit_scale(help, sc, w - 64), t->quiet);
     }
-    if (!ui->channel_panel && !ui->stats)
-        am_text(fb, stride, x + 32, y + h - 48,
-                "LEFT/RIGHT BLADE+TAB  UP/DOWN ROW  OK EDIT  BACK CLOSE", 1,
-                t->quiet);
+    if (!ui->channel_panel && !ui->stats) {
+        static const char keys[] =
+            "LEFT/RIGHT BLADE+TAB  UP/DOWN ROW  OK EDIT  BACK CLOSE";
+        am_text(fb, stride, x + 32, y + h - 48, keys,
+                am_fit_scale(keys, sc, w - 64), t->quiet);
+    }
 }
 
 /* --------------------------------------------------------------- input -- */
@@ -1762,7 +1789,7 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
     case R_MIRROR: s->mirror ^= 1; return 1;
     case R_FLIP: s->flip ^= 1; return 1;
     case R_PRESET_SLOT: s->preset_slot = (s->preset_slot + dir + 3) % 3; return 1;
-    case R_ANTENNA: s->antenna = (s->antenna + dir + 23) % 23; return 1;
+    case R_ANTENNA: s->antenna = (s->antenna + dir + 24) % 24; return 1;
     case R_ROUTE: s->route = (s->route + dir + 5) % 5; return 1;
     case R_GAIN:
         if (s->gain == 0) s->gain = dir > 0 ? 1 : 10;
@@ -2323,12 +2350,13 @@ int am_maps_find(const char *text, unsigned long *out, int max)
         char *dash = strchr(line, '-');
         if (dash) {
             unsigned long start = strtoul(line, NULL, 16);
-            unsigned long end = strtoul(dash + 1, NULL, 16);
+            char *perms;
+            unsigned long end = strtoul(dash + 1, &perms, 16);
             /* Only the live 1920x1080 ARGB surfaces may be written to. Any
              * other dmabuf (video frames, smaller buffers) would be corrupted
              * by a full-frame blit. */
             if (start && end > start && (end - start) == want &&
-                strstr(line, "dmabuf")) {
+                strncmp(perms, " rw", 3) == 0 && strstr(line, "dmabuf")) {
                 int dup = 0;
                 for (int i = 0; i < count; i++)
                     if (out[i] == start) { dup = 1; break; }
@@ -2347,6 +2375,67 @@ static long am_now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Optional full-screen video, adapted from SlayMedia/OpenDJI 30a4230.
+ * The two producer paths can coexist after a daemon restart. Wait for a
+ * sequence change on each before drawing, so stale files cannot win. */
+typedef struct {
+    uint32_t seq;
+    int seen;
+} am_video_cursor_t;
+
+static int am_video_read(int fd, am_video_cursor_t *cursor, uint32_t *pixels)
+{
+    odji_canvas_hdr_t h, end;
+    if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h ||
+        h.magic != ODJI_CANVAS_MAGIC || h.w != ODJI_CANVAS_W ||
+        h.h != ODJI_CANVAS_H || h.mode != 1u) {
+        cursor->seen = 0;
+        return 0;
+    }
+    /* Legacy atomically renamed canvases also use odd sequence numbers. */
+    if (h.reserved[0] == 1u && (h.seq & 1u)) return 0;
+    if (!cursor->seen) {
+        cursor->seq = h.seq;
+        cursor->seen = 1;
+        return 0;
+    }
+    if (h.seq == cursor->seq) return 0;
+    size_t bytes = ODJI_CANVAS_PIXELS * sizeof *pixels;
+    if (pread(fd, pixels, bytes, sizeof h) != (ssize_t)bytes) return 0;
+    if (h.reserved[0] == 1u &&
+        (pread(fd, &end, sizeof end, 0) != (ssize_t)sizeof end ||
+         end.seq != h.seq || end.mode != h.mode)) return 0;
+    cursor->seq = h.seq;
+    return 1;
+}
+
+_Static_assert(ODJI_CANVAS_W * 3 == AM_FRAME_W && ODJI_CANVAS_H * 3 == AM_FRAME_H,
+               "full-screen scaling requires a 3:1 canvas");
+static void am_scale_3x(uint32_t *dst, const uint32_t *src)
+{
+    for (unsigned y = 0; y < ODJI_CANVAS_H; y++) {
+        uint32_t *row = dst + 3 * y * AM_FRAME_W;
+        for (unsigned x = 0; x < ODJI_CANVAS_W; x++) {
+            uint32_t c = *src++ | 0xff000000u;
+            row[3 * x] = row[3 * x + 1] = row[3 * x + 2] = c;
+        }
+        memcpy(row + AM_FRAME_W, row, AM_FRAME_W * sizeof *row);
+        memcpy(row + 2 * AM_FRAME_W, row, AM_FRAME_W * sizeof *row);
+    }
+}
+
+static int am_video_live(long age_ms)
+{
+    return age_ms >= 0 && age_ms < 250;
+}
+
+static int am_present_due(int menu, int fresh, int live, long since_push)
+{
+    if (fresh) return 1;
+    if (menu) return since_push >= (live ? 16 : 33);
+    return live && since_push >= 100;
 }
 
 #ifndef ODJI_ANALOG_TEST
@@ -2710,6 +2799,8 @@ static void am_handle_result(int r)
     }
 }
 
+static void am_drop_backups(void);
+
 static int am_scan_maps(void)
 {
     FILE *f = fopen("/proc/self/maps", "r");
@@ -2730,7 +2821,14 @@ static int am_scan_maps(void)
     }
     fclose(f);
     buf[off < cap ? off : cap - 1] = 0;
-    g_nsurf = am_maps_find(buf, g_surf, AM_MAX_SURF);
+    unsigned long next[AM_MAX_SURF];
+    int n = am_maps_find(buf, next, AM_MAX_SURF);
+    if (n != g_nsurf || memcmp(g_surf, next, (size_t)n * sizeof *next) != 0) {
+        /* Never restore a previous surface's pixels into its replacement. */
+        am_drop_backups();
+        memcpy(g_surf, next, (size_t)n * sizeof *next);
+        g_nsurf = n;
+    }
     free(buf);
     return g_nsurf;
 }
@@ -2828,7 +2926,7 @@ static void am_overlay_flag(int on)
     }
 }
 
-static void am_paint(int on, int was_on)
+static void am_paint(int on, int was_on, const uint32_t *video)
 {
     if (on != was_on) {
         am_overlay_flag(on);
@@ -2849,20 +2947,12 @@ static void am_paint(int on, int was_on)
             g_panel_valid = 1;
         }
         am_capture_all(&g_panel);
-        if (g_canvas && now - g_last_render >= 50) {
+        if (g_canvas && (!was_on || now - g_last_render >= 50)) {
             am_draw(g_canvas, AM_FRAME_W, &g_theme, &g_set, &g_st, &g_ui,
                     &g_bg, now);
             g_last_render = now;
         }
-        if (g_canvas) {
-            am_blit();
-            g_frames++;
-        }
         am_shot_if_requested();
-        if (g_repush && now - g_last_repush >= 33) {
-            g_repush();
-            g_last_repush = now;
-        }
     } else if (!on && was_on) {
         if (g_panel_valid) {
             am_restore_all(&g_panel);
@@ -2870,17 +2960,34 @@ static void am_paint(int on, int was_on)
         }
         am_log("restored");
     }
+    /* Scale directly on the worker. Only the menu runs in am_pre_push. */
+    if (video)
+        for (int i = 0; i < g_nsurf; i++)
+            am_scale_3x((uint32_t *)g_surf[i], video);
+    if (on && g_canvas && g_nsurf > 0) {
+        am_blit();
+        g_frames++;
+    }
 }
 
 static void *am_worker(void *arg)
 {
     (void)arg;
     am_log("worker start");
-    int was_on = 0, fd0 = -1, fd3 = -1;
+    int was_on = 0;
+    const char *const keys[] = {"/dev/input/event0", "/dev/input/event2",
+                                "/dev/input/event3"};
+    int keyfds[] = {-1, -1, -1};
     int fdt = -1;
     int axmin = 0, axmax = 0, aymin = 0, aymax = 0;
     int tx = 0, ty = 0, touching = 0;
     long last_tap = 0;
+    static uint32_t pixels[ODJI_CANVAS_PIXELS];
+    const char *const sources[] = {AM_DIR "/sdr-canvas.shm",
+                                   AM_DIR "/sdr-canvas.bin"};
+    am_video_cursor_t cursor[2] = {0};
+    long last_frame = -1, fps_start = 0;
+    unsigned frames = 0, presents = 0;
     while (g_run) {
         long ms = am_now_ms();
         if (ms - g_last_scan > 2000) {
@@ -2939,13 +3046,50 @@ static void *am_worker(void *arg)
         }
         if (on && g_ui.scan_running && ms > g_ui.scan_start + 8000)
             g_ui.scan_running = 0;
-        am_paint(on, was_on);
+        int video = g_nsurf > 0 && g_repush && access(AM_VIDEO_ON, F_OK) == 0;
+        int fresh = 0;
+        if (video) {
+            for (size_t i = 0; i < sizeof sources / sizeof sources[0]; i++) {
+                int fd = open(sources[i], O_RDONLY | O_NONBLOCK);
+                if (fd < 0) { cursor[i].seen = 0; continue; }
+                fresh = am_video_read(fd, &cursor[i], pixels);
+                close(fd);
+                if (fresh) { last_frame = ms; break; }
+            }
+        } else {
+            memset(cursor, 0, sizeof cursor);
+            last_frame = -1;
+        }
+        int live = last_frame >= 0 && am_video_live(ms - last_frame);
+        int due = am_present_due(on, fresh, live, ms - g_last_repush);
+        /* Avoid copying the panel every 4 ms between video updates. */
+        if (on != was_on || due)
+            am_paint(on, was_on, fresh ? pixels : NULL);
+        if (g_repush && g_nsurf > 0 && due) {
+            int rc = g_repush();
+            g_last_repush = ms;
+            if (live && rc == 0) presents++;
+        }
+        if (live && g_set.debug) {
+            if (!fps_start) fps_start = ms;
+            if (fresh) frames++;
+            if (ms - fps_start >= 2000) {
+                long dt = ms - fps_start;
+                am_log("fps: present=%ld frame=%ld over %ldms",
+                       presents * 1000L / dt, frames * 1000L / dt, dt);
+                fps_start = ms;
+                frames = presents = 0;
+            }
+        } else {
+            fps_start = 0;
+            frames = presents = 0;
+        }
 
         if (on) {
-            if (fd0 < 0) fd0 = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
-            if (fd3 < 0) fd3 = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
-            for (int k = 0; k < 2; k++) {
-                int f = k ? fd3 : fd0;
+            for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+                if (keyfds[k] < 0)
+                    keyfds[k] = open(keys[k], O_RDONLY | O_NONBLOCK);
+                int f = keyfds[k];
                 if (f < 0) continue;
                 struct {
                     long sec, usec;
@@ -3037,21 +3181,26 @@ static void *am_worker(void *arg)
                 fdt = -1;
             }
         }
-        if (!on) {
+        if (!on && was_on) {
             /* Close the input fds with the panel: a new open starts with an
              * empty evdev queue, so keys pressed while the panel was hidden
              * cannot replay into it on the next open (bump safety). */
-            if (fd0 >= 0) { close(fd0); fd0 = -1; }
-            if (fd3 >= 0) { close(fd3); fd3 = -1; }
+            for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+                if (keyfds[k] >= 0) close(keyfds[k]);
+                keyfds[k] = -1;
+            }
             if (fdt >= 0) { close(fdt); fdt = -1; }
         }
         /* Transition state: without this the "on" block re-reads the conf and
          * reloads the theme every 10 ms, and clears the pending bg/sounds
          * flags before OK can write them. */
         was_on = on;
-        struct timespec ts = {0, 10 * 1000 * 1000};
+        struct timespec ts = {0, (video ? 4 : 10) * 1000 * 1000};
         nanosleep(&ts, NULL);
     }
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++)
+        if (keyfds[k] >= 0) close(keyfds[k]);
+    if (fdt >= 0) close(fdt);
     return NULL;
 }
 

@@ -60,7 +60,7 @@ static void preview(int argc, char **argv)
     st.temp_c = 41;
     st.frames = 12345;
     st.uptime_s = 3600;
-    snprintf(st.die, sizeof st.die, "1020");
+    snprintf(st.die, sizeof st.die, "Sparrow2-USB3-5G");
     snprintf(st.air_model, sizeof st.air_model, "P1 AIR");
     snprintf(st.air_sw, sizeof st.air_sw, "01.00.0800");
     snprintf(st.scan_mask, sizeof st.scan_mask, "000000ff0f000000000000");
@@ -69,7 +69,7 @@ static void preview(int argc, char **argv)
     ui.tab[ui.blade] = am_clampi(tab, 0, am_tab_count(ui.blade) - 1);
     ui.row[ui.blade] = 0;
     if (page == 1) ui.channel_panel = 1;
-    if (page == 2) ui.stats = 1;
+    if (page == 2) { ui.stats = 1; if (ui.blade < 2) ui.tab[ui.blade] = 2; }
     if (page == 3) {
         ui.pending = 1;
         ui.editing = 1;
@@ -117,11 +117,93 @@ static void preview(int argc, char **argv)
            out, ui.blade, ui.tab[ui.blade], s.mode, page, t.name);
 }
 
+static void test_video(void)
+{
+    static odji_canvas_shm_t frame;
+    static uint32_t src[ODJI_CANVAS_PIXELS];
+    am_video_cursor_t cursor = {0};
+    FILE *stream = tmpfile();
+    CHECK(stream != NULL, "video temp file");
+    if (!stream) return;
+    int fd = fileno(stream);
+    frame.hdr.magic = ODJI_CANVAS_MAGIC;
+    frame.hdr.w = ODJI_CANVAS_W;
+    frame.hdr.h = ODJI_CANVAS_H;
+    frame.hdr.mode = 1;
+    frame.hdr.reserved[0] = 1;
+    frame.hdr.seq = 2;
+    for (unsigned i = 0; i < ODJI_CANVAS_PIXELS; i++) frame.pixels[i] = i;
+    CHECK(pwrite(fd, &frame, sizeof frame, 0) == (ssize_t)sizeof frame, "canvas write");
+    CHECK(!am_video_read(fd, &cursor, src), "ignore pre-existing stale frame");
+    frame.hdr.seq = 3;
+    pwrite(fd, &frame.hdr, sizeof frame.hdr, 0);
+    CHECK(!am_video_read(fd, &cursor, src), "skip frame while writer is active");
+    frame.hdr.seq = 4;
+    pwrite(fd, &frame.hdr, sizeof frame.hdr, 0);
+    CHECK(am_video_read(fd, &cursor, src), "fresh analog frame");
+    CHECK(!am_video_read(fd, &cursor, src), "skip duplicate frame");
+    CHECK(!memcmp(src, frame.pixels, sizeof src), "all pixels read");
+    uint32_t *dst = calloc(AM_FRAME_W * AM_FRAME_H, sizeof *dst);
+    CHECK(dst != NULL, "full screen allocation");
+    if (dst) {
+        am_scale_3x(dst, src);
+        int match = 1;
+        for (unsigned y = 0; y < AM_FRAME_H; y++)
+            for (unsigned x = 0; x < AM_FRAME_W; x++)
+                if (dst[y * AM_FRAME_W + x] != (src[y / 3 * ODJI_CANVAS_W + x / 3] |
+                                                   0xff000000u)) match = 0;
+        CHECK(match, "3x opaque nearest-neighbour scale");
+        free(dst);
+    }
+    frame.hdr.reserved[0] = 0;
+    frame.hdr.seq = 5;
+    pwrite(fd, &frame.hdr, sizeof frame.hdr, 0);
+    CHECK(am_video_read(fd, &cursor, src), "legacy odd sequence is valid");
+    frame.hdr.seq = 6;
+    pwrite(fd, &frame.hdr, sizeof frame.hdr, 0);
+    CHECK(ftruncate(fd, sizeof frame - 1) == 0, "truncate test canvas");
+    CHECK(!am_video_read(fd, &cursor, src) && cursor.seq == 5, "short read never drawn");
+    frame.hdr.mode = 0;
+    pwrite(fd, &frame, sizeof frame, 0);
+    CHECK(!am_video_read(fd, &cursor, src) && !cursor.seen, "digital pass through");
+    frame.hdr.mode = 1;
+    frame.hdr.w++;
+    pwrite(fd, &frame.hdr, sizeof frame.hdr, 0);
+    CHECK(!am_video_read(fd, &cursor, src) && !cursor.seen, "reject bad geometry");
+    fclose(stream);
+
+    CHECK(am_present_due(0, 1, 0, 4), "immediate present on fresh frame");
+    CHECK(am_present_due(1, 1, 1, 4), "menu does not cap fresh video");
+    CHECK(!am_present_due(0, 0, am_video_live(99), 99), "no premature heartbeat");
+    CHECK(am_present_due(0, 0, am_video_live(100), 100), "brief stall heartbeat");
+    CHECK(!am_present_due(0, 0, am_video_live(250), 250), "stop presenting stale video");
+    CHECK(!am_present_due(0, 0, am_video_live(-1), 500), "no video while disabled");
+    CHECK(am_present_due(1, 0, 1, 16), "live menu cadence");
+    CHECK(!am_present_due(1, 0, 0, 16), "menu-only skips early repush");
+    CHECK(am_present_due(1, 0, 0, 33), "menu-only cadence preserved");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--render")) {
         preview(argc, argv);
         return 0;
+    }
+
+    test_video();
+    CHECK(am_fit_scale("ABC", 2, 1000) == 2, "fit keeps scale");
+    CHECK(am_fit_scale("ABCDEFGHIJ", 4, 130) == 2, "fit shrinks");
+    CHECK(am_fit_scale("ABCDEFGHIJ", 4, 10) == 1, "fit floor 1");
+    CHECK(am_glyph('%') != am_glyph(' '), "percent glyph");
+
+    /* Growing a tab must leave space for its own terminator. */
+    const int rows[3][4] = {{8, 5, 7, 0}, {8, 10, 7, 3}, {4, 4, 3, 0}};
+    for (int blade = 0; blade < 3; blade++) {
+        for (int tab = 0; tab < am_tab_count(blade); tab++) {
+            int n;
+            const int *ids = am_tab_rows(blade, tab, &n);
+            CHECK(n == rows[blade][tab] && ids[n] == -1, "tab row count");
+        }
     }
 
     /* ---- theme: role keys + legacy fallbacks ---- */
@@ -185,7 +267,7 @@ int main(int argc, char **argv)
     CHECK(s2.brightness == -15 && s2.contrast == 120 && s2.aspect == 2 &&
           s2.antenna == 8 && s2.route == 4 && s2.gain == 7, "settings values");
     am_settings_parse("antenna=99\nroute=99\n", &s2);
-    CHECK(s2.antenna == 22 && s2.route == 4, "antenna/route clamp");
+    CHECK(s2.antenna == 23 && s2.route == 4, "antenna/route clamp");
     am_settings_parse("dvr_quality=5\n", &s2);
     CHECK(s2.dvr_quality == 6, "dvr quality snaps to 4/6/8");
 
@@ -416,7 +498,7 @@ int main(int argc, char **argv)
           am_scan_found(&st, 0, 0) == 0, "scan mask decode");
     char bv[64];
     am_row_value(R_BACKEND, &s, &st, bv, sizeof bv);
-    CHECK(strstr(bv, "DIE") != NULL, "backend readiness value");
+    CHECK(strstr(bv, "RADIO") != NULL, "backend readiness value");
     CHECK(am_row_desc(R_AIR_BITRATE).kind == 2 &&
           am_row_desc(R_AIR_MCS).kind == 2, "air rows read-only");
     init_ui(&ui);
@@ -438,6 +520,7 @@ int main(int argc, char **argv)
         const char *maps =
             "7f0000000000-7f00007e9000 rw-s 00000000 00:0e 123 /dmabuf:foo\n"
             "7f1000000000-7f10007e9000 rw-s 00000000 00:0e 124 /dmabuf:bar\n"
+            "7f3000000000-7f30007e9000 r--s 00000000 00:0e 129 /dmabuf:readonly\n"
             "7f2000000000-7f2000100000 rw-s 00000000 00:0e 125 /dmabuf:small\n"
             "7f3000000000-7f30007e9000 rw-s 00000000 00:0e 126 /anon\n"
             "7f1000000000-7f10007e9000 rw-s 00000000 00:0e 124 /dmabuf:bar\n";
@@ -670,9 +753,11 @@ int main(int argc, char **argv)
     }
 
     /* ---- PPM loader ---- */
-    const char *ppm = "/tmp/am_test.ppm";
-    FILE *f = fopen(ppm, "wb");
+    char ppm[] = "/tmp/am_test.XXXXXX";
+    int ppmfd = mkstemp(ppm);
+    FILE *f = ppmfd < 0 ? NULL : fdopen(ppmfd, "wb");
     CHECK(f != NULL, "ppm temp");
+    if (!f && ppmfd >= 0) { close(ppmfd); remove(ppm); }
     if (f) {
         fputs("P6\n2 1\n255\n", f);
         fwrite("\x01\x02\x03\x04\x05\x06", 1, 6, f);

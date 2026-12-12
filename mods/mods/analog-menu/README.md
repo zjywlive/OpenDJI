@@ -56,6 +56,24 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   `analog.cmd` is bounded to 64 KiB, and only backend-relevant rows emit
   `set-*` actions.
 
+## Optional full-screen analog video
+
+The default remains the centered `sdr-view` display. The presence of
+`/data/local/tmp/odji/video-on` selects the full-screen compositor adapted
+from SlayMedia/OpenDJI (`30a4230`). This requires the matching `sdr-view`
+build, which yields drawing to the menu while this flag exists. The separate
+`analog-on` flag still controls whether the settings panel is visible.
+
+The worker polls `sdr-canvas.bin` and `sdr-canvas.shm` every 4 ms. It waits
+for a sequence change on each source to avoid replaying an old file, skips
+incomplete writes, and scales new analog frames from 640×360 to 1920×1080
+directly on writable surfaces. It requests a refresh on each new frame, with
+a 100 ms heartbeat during short stalls. With the panel closed, refresh requests
+stop once the last frame is 250 ms old. The stock UI continues to draw.
+Debug mode logs successful refresh requests and new frames per second to
+`analog-menu.log` every two seconds. These counters do not measure panel FPS.
+The full-screen path has host test coverage only.
+
 ## Controls
 
 | Key | Action |
@@ -69,7 +87,7 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
 | tap (opt-in) | select a blade/tab/row/cell; tap again to activate |
 | tap footer (opt-in) | same as back |
 
-Keys are read directly from `/dev/input/event0` and `event3` with raw syscalls,
+Keys are read directly from `/dev/input/event0`, `event2` (G3 D-pad) and `event3` with raw syscalls,
 so an input interposer in the same process cannot swallow them. In the live
 view (panel hidden) the arrows do nothing — a bumped key never changes a
 channel in flight.

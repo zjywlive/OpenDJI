@@ -29,9 +29,11 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <dlfcn.h>
 
 #include "../../api.h"
+#include "../../../sdr/canvas_shm.h"
 
 #define SV_FRAME_W      1920
 #define SV_FRAME_H      1080
@@ -44,22 +46,12 @@
 
 #define SV_DIR          "/data/local/tmp/odji"
 #define SV_CANVAS_PATH  SV_DIR "/sdr-canvas.bin"
+#define SV_CANVAS_SHM   SV_DIR "/sdr-canvas.shm"
 #define SV_ANALOG_ON    SV_DIR "/analog-on"
 #define SV_DISABLE_FLAG SV_DIR "/sdr-view-off"
 #define SV_LOG_PATH     SV_DIR "/sdr-view.log"
 
-typedef struct {
-    uint32_t magic;
-    uint32_t w;
-    uint32_t h;
-    uint32_t seq;
-    uint32_t mode;        /* 0=digital, 1=analog, 2=scanning */
-    uint32_t freq_mhz;
-    int32_t  signal_db;
-    uint32_t ant_sel;
-    uint32_t hsync_score;
-    uint32_t reserved[7];
-} sv_canvas_hdr_t;
+typedef odji_canvas_hdr_t sv_canvas_hdr_t;
 
 /* Pure 2x centered upscale blit (640x360 -> 1280x720 at x=320, y=180) into 1920x1080 ARGB.
  * Also exported for host unit testing. */
@@ -171,10 +163,7 @@ static uint32_t *g_surfs[SV_MAX_SURF];
 static int g_nsurf = 0;
 static int (*g_repush)(void) = NULL;
 
-static struct {
-    sv_canvas_hdr_t hdr;
-    uint32_t pixels[SV_CANVAS_W * SV_CANVAS_H];
-} g_canvas;
+static odji_canvas_shm_t g_canvas;
 
 static void sv_log(const char *fmt, ...)
 {
@@ -224,8 +213,35 @@ static int sv_find_surfaces(void)
     return g_nsurf;
 }
 
+/* Shared-memory canvas (POC 1.6): map sdr-canvas.shm once at startup and snap
+ * complete frames out of it with plain loads — no 921 KB pread per poll.  If
+ * the file is absent (older daemon) the mod falls back to the .bin fd path. */
+static volatile const odji_canvas_shm_t *g_shm_canvas;
+
+static int sv_shm_init(void)
+{
+    int fd = open(SV_CANVAS_SHM, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size != (off_t)sizeof(odji_canvas_shm_t)) {
+        close(fd);
+        return -1;
+    }
+    void *m = mmap(NULL, sizeof(odji_canvas_shm_t), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return -1;
+    g_shm_canvas = (volatile const odji_canvas_shm_t *)m;
+    return 0;
+}
+
 static int sv_read_canvas(void)
 {
+    if (g_shm_canvas) {
+        int r = odji_canvas_shm_read(g_shm_canvas, &g_canvas, 3);
+        if (r != 0) return -1;
+        if (!sv_validate_canvas(&g_canvas.hdr, sizeof(g_canvas))) return -1;
+        return 0;
+    }
     int fd = open(SV_CANVAS_PATH, O_RDONLY);
     if (fd < 0) return -1;
     int r = sv_read_canvas_fd(fd, &g_canvas, sizeof(g_canvas));
@@ -282,6 +298,8 @@ static void *sv_worker_main(void *arg)
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     int ns = sv_find_surfaces();
+    if (sv_shm_init() == 0) sv_log("canvas: shared-memory mmap ok");
+    else                     sv_log("canvas: no shm, using sdr-canvas.bin");
     sv_log("online: surfaces=%d repush=%p", ns, (void *)g_repush);
 
     int evfds[2];
@@ -295,7 +313,9 @@ static void *sv_worker_main(void *arg)
     while (g_run) {
         sv_poll_back_longpress(evfds, 2, &back_down, &back_trig);
 
-        if (sv_file_exists(SV_DISABLE_FLAG) || sv_file_exists(SV_ANALOG_ON)) {
+        if (sv_file_exists(SV_DISABLE_FLAG) || sv_file_exists(SV_ANALOG_ON) ||
+            sv_file_exists(SV_DIR "/video-on")) {
+            last_seq = 0;
             usleep(60000);
             continue;
         }
@@ -328,6 +348,10 @@ static void *sv_worker_main(void *arg)
             }
         }
         usleep(16000); /* 60 Hz poll: keep up with the daemon's ~33 Hz canvas */
+    }
+    if (g_shm_canvas) {
+        munmap((void *)g_shm_canvas, sizeof *g_shm_canvas);
+        g_shm_canvas = NULL;
     }
     if (evfds[0] >= 0) close(evfds[0]);
     if (evfds[1] >= 0) close(evfds[1]);

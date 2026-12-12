@@ -40,16 +40,16 @@ mods: $(MODS)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(LOADER): loader/loader.c api.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+$(LOADER): loader/loader.c loader/menu_bridge.c loader/menu_bridge.h api.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ loader/loader.c loader/menu_bridge.c $(LDFLAGS)
 
 $(BUILD)/mod_menu_inject.so: mods/menu-inject/menu_inject.c api.h | $(BUILD)
 	$(CC) $(CFLAGS) -DODJI_LOADER -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c api.h | $(BUILD)
+$(BUILD)/mod_analog_menu.so: mods/analog-menu/analog_menu.c api.h ../sdr/canvas_shm.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c api.h | $(BUILD)
+$(BUILD)/mod_sdr_view.so: mods/sdr-view/sdr_view.c api.h ../sdr/canvas_shm.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 $(BUILD)/mod_input_guard.so: mods/input-guard/input_guard.c api.h | $(BUILD)
@@ -67,6 +67,7 @@ $(BUILD)/mod_background.so: mods/background/background.c api.h | $(BUILD)
 # Host syntax check when no cross compiler is available:
 check-host:
 	$(HOSTCC) -fsyntax-only -I. loader/loader.c \
+	    loader/menu_bridge.c \
 	    mods/menu-inject/menu_inject.c \
 	    mods/analog-menu/analog_menu.c \
 	    mods/sdr-view/sdr_view.c \
@@ -124,7 +125,7 @@ test-health:
 
 # Docker cross-build: image contains the NDK r27c aarch64 toolchain.
 docker:
-	docker build -t opendji-mods-builder -f Dockerfile .
+	docker build -t opendji-mods-builder -f Dockerfile --build-context canvas=../sdr .
 	@mkdir -p $(BUILD)
 	docker run --rm -v "$(CURDIR)/$(BUILD)":/out opendji-mods-builder \
 	    sh -c "cp /src/build/*.so /out/"

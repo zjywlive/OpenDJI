@@ -20,8 +20,7 @@
  * Env overrides (host-side testing): ODJI_MODS_DIR, ODJI_STATE_DIR.
  *
  * Status: SCAFFOLD. The constructor/dlopen/crash-guard logic is real and
- * compiles for aarch64; the menu bridge and the dji_glasses hook points are
- * placeholders to be filled after on-device REA (see mods/README.md roadmap).
+ * compiles for aarch64. Local menu dispatch is opt-in via menu-bridge-on.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -39,6 +38,7 @@
 
 #include "../api.h"
 #include "marker.h"
+#include "menu_bridge.h"
 
 #define DEFAULT_MODS_DIR  "/vendor/odji/mods"
 #define DEFAULT_STATE_DIR "/data/local/tmp/odji"
@@ -203,6 +203,10 @@ static void *health_writer(void *arg)
                     odji_frames_flowed, odji_health_active);
             fclose(f);
         }
+        /* Only the main lock holder consumes commands, and only when
+         * explicitly selected over the default SDR / host dispatcher. */
+        path_join(p, sizeof p, state_dir(), "menu-bridge-on");
+        if (access(p, F_OK) == 0) odji_menu_dispatch_once();
         sleep(1);
     }
     return NULL;
@@ -376,7 +380,7 @@ static int load_mods(void)
         loaded++;
         log_line("mod loaded: %s v%s (%s)", m->name, m->version, names[i]);
         if (m->register_menu)
-            m->register_menu(m->name, NULL, NULL); /* menu bridge: placeholder */
+            m->register_menu(m->name, NULL, NULL);
         free(names[i]);
     }
     return loaded;
