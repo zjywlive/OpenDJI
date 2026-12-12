@@ -27,6 +27,9 @@ class AuditTest(unittest.TestCase):
                             '--frames', '3', '--segment-frames', '2'], check=True, timeout=5)
             cls.first = (root / 'clip.000001.avi').read_bytes()
             cls.second = (root / 'clip.000002.avi').read_bytes()
+            subprocess.run([cls.video, root / 'other.avi', '--canvas', canvas, '--fps', '50',
+                            '--frames', '1', '--segment-frames', '2'], check=True, timeout=5)
+            cls.other_rate = (root / 'other.000001.avi').read_bytes()
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -59,6 +62,46 @@ class AuditTest(unittest.TestCase):
         self.assertEqual([(s['number'], s['frames'], s['fps']) for s in report['segments']],
                          [(1, 2, 60), (2, 1, 60)])
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
+
+    def test_mixed_frame_rates(self):
+        self.one.write_bytes(self.first)
+        self.two.write_bytes(self.other_rate)
+        report = self.cli(1, expected=2)
+        self.assertEqual(report['error'], 'mixed_frame_rates')
+        self.assertEqual(report['frame_rates'], [50, 60])
+        self.assertEqual([s['fps'] for s in report['segments']], [60, 50])
+        self.assertEqual(report['valid_frames'], 3)
+        self.assertTrue(all('error' not in s for s in report['segments']))
+
+    def test_mixed_rates_with_damaged_first_segment(self):
+        self.one.write_bytes(self.first[:-1])
+        self.two.write_bytes(self.other_rate)
+        self.assertNotIn('error', self.cli(1))
+        Path(f'{self.base}.000004.avi').write_bytes(self.first)
+        report = self.cli(1)
+        self.assertEqual(report['error'], 'mixed_frame_rates')
+        self.assertEqual(report['segments'][0]['error'], 'truncated')
+        self.assertEqual(report['missing_ranges'], [[3, 3]])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg is optional')
+    def test_mixed_rates_still_decode_every_segment(self):
+        self.one.write_bytes(self.other_rate)
+        self.two.write_bytes(self.first)
+        report = self.cli(1, decode=True)
+        self.assertEqual(report['error'], 'mixed_frame_rates')
+        self.assertEqual([s['decoded_frames'] for s in report['segments']], [1, 2])
+        self.assertEqual(report['valid_frames'], 3)
+
+    def test_decode_error_does_not_hide_mixed_rates(self):
+        self.one.write_bytes(self.first)
+        self.two.write_bytes(self.other_rate)
+        with patch('shutil.which', return_value='ffmpeg'), patch.object(
+                avi_audit, 'decode_segment', side_effect=[ValueError('decode_failed'), None]):
+            report = avi_audit.audit(self.base, decode=True)
+        self.assertEqual(report['error'], 'mixed_frame_rates')
+        self.assertEqual(report['segments'][0]['error'], 'decode_failed')
+        self.assertEqual(report['segments'][1]['decoded_frames'], 1)
+        self.assertEqual(report['valid_frames'], 1)
 
     def test_names_and_gaps(self):
         self.assertEqual(self.cli(1)['error'], 'no_segments')

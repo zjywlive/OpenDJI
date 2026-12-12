@@ -117,6 +117,7 @@ def check_segment(directory, name, result, ffmpeg=None):
         del result['error_frame']
         if cursor != index:
             raise ValueError('frame_extent')
+        result['fps'] = fps
         if ffmpeg:
             result['structure_ok'] = True
             decode_segment(ffmpeg, fd, frames)
@@ -125,7 +126,7 @@ def check_segment(directory, name, result, ffmpeg=None):
                     info.st_size, info.st_mtime_ns, info.st_ctime_ns):
                 raise ValueError('segment_changed')
             result['decoded_frames'] = frames
-        result.update(frames=frames, fps=fps)
+        result['frames'] = frames
     finally:
         os.close(fd)
 
@@ -191,7 +192,10 @@ def audit(base, expected_segments=None, *, decode=False):
             missing.append([expected, expected_segments])
         unexpected = [n for n, _ in candidates if n > expected_segments]
         missing = [[a, min(b, expected_segments)] for a, b in missing if a <= expected_segments]
-    ok = bool(segments) and not (invalid or missing or unexpected) and all('error' not in s for s in segments)
+    # video.c fixes the rate at recording start. Segment lengths may vary.
+    rates = {s['fps'] for s in segments if 'fps' in s and s.get('error') != 'segment_changed'}
+    ok = (len(rates) == 1 and not (invalid or missing or unexpected)
+          and all('error' not in s for s in segments))
     report = dict(ok=ok, segments=segments, invalid_names=sorted(invalid), missing_ranges=missing,
                   valid_frames=sum(s.get('frames', 0) for s in segments))
     if expected_segments is not None:
@@ -200,6 +204,8 @@ def audit(base, expected_segments=None, *, decode=False):
         report['decode'] = True
     if not segments:
         report['error'] = 'no_segments'
+    elif len(rates) > 1:
+        report.update(error='mixed_frame_rates', frame_rates=sorted(rates))
     return report
 
 
