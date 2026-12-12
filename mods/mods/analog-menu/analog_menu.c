@@ -2510,7 +2510,10 @@ typedef struct {
 static int am_video_read(int fd, am_video_cursor_t *cursor, uint32_t *pixels)
 {
     odji_canvas_hdr_t h, end;
-    if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h ||
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(odji_canvas_shm_t) ||
+        pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h ||
         h.magic != ODJI_CANVAS_MAGIC || h.w != ODJI_CANVAS_W ||
         h.h != ODJI_CANVAS_H || h.mode != 1u) {
         cursor->seen = 0;
@@ -2518,7 +2521,7 @@ static int am_video_read(int fd, am_video_cursor_t *cursor, uint32_t *pixels)
     }
     /* Legacy atomically renamed canvases also use odd sequence numbers. */
     if (h.reserved[0] == 1u && (h.seq & 1u)) return 0;
-    if (!cursor->seen) {
+    if (!cursor->seen || !pixels) {
         cursor->seq = h.seq;
         cursor->seen = 1;
         return 0;
@@ -2528,9 +2531,24 @@ static int am_video_read(int fd, am_video_cursor_t *cursor, uint32_t *pixels)
     if (pread(fd, pixels, bytes, sizeof h) != (ssize_t)bytes) return 0;
     if (h.reserved[0] == 1u &&
         (pread(fd, &end, sizeof end, 0) != (ssize_t)sizeof end ||
-         end.seq != h.seq || end.mode != h.mode)) return 0;
+         memcmp(&end, &h, sizeof h))) return 0;
     cursor->seq = h.seq;
     return 1;
+}
+
+static int am_video_poll(const char *const sources[2], am_video_cursor_t cursor[2],
+                         uint32_t *pixels)
+{
+    /* Reopen both names for atomic replacement. Even when shm wins, consume
+     * the bin sequence without reading its pixels so it cannot replay later. */
+    int fresh = 0;
+    for (size_t i = 0; i < 2; i++) {
+        int fd = open(sources[i], O_RDONLY | O_NONBLOCK);
+        if (fd < 0) { cursor[i].seen = 0; continue; }
+        if (am_video_read(fd, &cursor[i], fresh ? NULL : pixels)) fresh = 1;
+        close(fd);
+    }
+    return fresh;
 }
 
 _Static_assert(ODJI_CANVAS_W * 3 == AM_FRAME_W && ODJI_CANVAS_H * 3 == AM_FRAME_H,
@@ -3192,13 +3210,8 @@ static void *am_worker(void *arg)
         int video = g_nsurf > 0 && g_repush && access(AM_VIDEO_ON, F_OK) == 0;
         int fresh = 0;
         if (video) {
-            for (size_t i = 0; i < sizeof sources / sizeof sources[0]; i++) {
-                int fd = open(sources[i], O_RDONLY | O_NONBLOCK);
-                if (fd < 0) { cursor[i].seen = 0; continue; }
-                fresh = am_video_read(fd, &cursor[i], pixels);
-                close(fd);
-                if (fresh) { last_frame = ms; break; }
-            }
+            fresh = am_video_poll(sources, cursor, pixels);
+            if (fresh) last_frame = ms;
         } else {
             memset(cursor, 0, sizeof cursor);
             last_frame = -1;

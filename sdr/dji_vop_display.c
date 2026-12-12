@@ -1159,7 +1159,7 @@ int dji_vop_push_argb(dji_vop_ctx_t *ctx,
                       uint32_t src_w, uint32_t src_h,
                       uint64_t timestamp_us)
 {
-    if (!ctx || !src_argb || !ctx->plane_acquired || src_w == 0u || src_h == 0u) {
+    if (!ctx || !src_argb || !ctx->plane_acquired || src_stride_px < src_w) {
         return DJI_VOP_ERR_EINVAL;
     }
 
@@ -1207,7 +1207,7 @@ int dji_vop_push_nv12(dji_vop_ctx_t *ctx,
                       uint64_t timestamp_us)
 {
     if (!ctx || !src_y || !src_uv || !ctx->plane_acquired ||
-        ctx->kapi_fmt != DJI_VOP_KAPI_NV12) {
+        ctx->kapi_fmt != DJI_VOP_KAPI_NV12 || src_y_stride < w || src_uv_stride < w) {
         return DJI_VOP_ERR_EINVAL;
     }
 

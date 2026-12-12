@@ -83,10 +83,13 @@ from SlayMedia/OpenDJI (`30a4230`). This requires the matching `sdr-view`
 build, which yields drawing to the menu while this flag exists. The separate
 `analog-on` flag still controls whether the settings panel is visible.
 
-The worker polls `sdr-canvas.bin` and `sdr-canvas.shm` every 4 ms. It waits
-for a sequence change on each source to avoid replaying an old file, skips
-incomplete writes, and scales new analog frames from 640×360 to 1920×1080
-directly on writable surfaces. It requests a refresh on each new frame, with
+The worker reopens `sdr-canvas.shm` and `sdr-canvas.bin` every 4 ms. Each
+path must change sequence after startup, disappearance or truncation.
+A producer restarting at the same sequence must publish another frame.
+When both advance together, the worker uses the shared canvas and records
+the file sequence without copying its pixels or replaying it on the next poll.
+It skips incomplete writes and scales new analog frames from 640×360 to
+1920×1080 directly on writable surfaces. It requests a refresh on each new frame, with
 a 100 ms heartbeat during short stalls. With the panel closed, refresh requests
 stop once the last frame is 250 ms old. The stock UI continues to draw.
 Debug mode logs successful refresh requests and new frames per second to

@@ -128,6 +128,55 @@ static void preview(int argc, char **argv)
            out, ui.blade, ui.tab[ui.blade], s.mode, page, t.name);
 }
 
+static void test_video_sources(void)
+{
+    char shm[] = "/tmp/am-shm-XXXXXX", bin[] = "/tmp/am-bin-XXXXXX";
+    const char *const paths[] = {shm, bin};
+    int a = mkstemp(shm), b = mkstemp(bin);
+    CHECK(a >= 0 && b >= 0, "temporary video paths");
+    if (a >= 0 && b >= 0) {
+        am_video_cursor_t cursor[2] = {0};
+        static uint32_t pixels[ODJI_CANVAS_PIXELS];
+        static odji_canvas_shm_t frame;
+        frame.hdr = (odji_canvas_hdr_t){.magic = ODJI_CANVAS_MAGIC,
+            .w = ODJI_CANVAS_W, .h = ODJI_CANVAS_H, .mode = 1, .seq = 2, .reserved = {1}};
+        frame.pixels[0] = 11;
+        CHECK(pwrite(a, &frame, sizeof frame, 0) == sizeof frame, "seed shm");
+        frame.pixels[0] = 22;
+        CHECK(pwrite(b, &frame, sizeof frame, 0) == sizeof frame, "seed bin");
+        CHECK(!am_video_poll(paths, cursor, pixels), "wait for changes on both paths");
+        frame.hdr.seq = 4;
+        CHECK(pwrite(b, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "advance bin");
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "advance shm");
+        CHECK(am_video_poll(paths, cursor, pixels) && pixels[0] == 11, "prefer shm on simultaneous updates");
+        CHECK(!am_video_poll(paths, cursor, pixels) && pixels[0] == 11, "never replay the skipped bin frame");
+        frame.hdr.seq = 6;
+        CHECK(pwrite(b, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "publish bin");
+        CHECK(am_video_poll(paths, cursor, pixels) && pixels[0] == 22, "switch to advancing bin");
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "publish shm");
+        CHECK(am_video_poll(paths, cursor, pixels) && pixels[0] == 11, "switch back with same sequence across paths");
+        CHECK(ftruncate(a, sizeof frame - 1) == 0, "short shm");
+        frame.hdr.seq = 8;
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "advance short shm");
+        pixels[0] = 33;
+        CHECK(!am_video_poll(paths, cursor, pixels) && pixels[0] == 33, "skip short payload before copying");
+        CHECK(ftruncate(a, sizeof frame) == 0, "restore shm length");
+        CHECK(!am_video_poll(paths, cursor, pixels), "length restoration alone is not a new frame");
+        frame.hdr.seq = 2;
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "restart shm");
+        CHECK(am_video_poll(paths, cursor, pixels) && pixels[0] == 11, "resume after sequence reset");
+        frame.hdr.seq = 6; /* Reuse the last bin sequence on a different inode. */
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "prepare replacement");
+        CHECK(rename(shm, bin) == 0, "replace bin atomically");
+        CHECK(!am_video_poll(paths, cursor, pixels) && !cursor[0].seen, "replacement alone cannot prove freshness");
+        frame.hdr.seq = 8;
+        CHECK(pwrite(a, &frame.hdr, sizeof frame.hdr, 0) == sizeof frame.hdr, "advance replacement");
+        CHECK(am_video_poll(paths, cursor, pixels) && pixels[0] == 11, "read replacement instead of old inode");
+    }
+    if (a >= 0) { close(a); unlink(shm); }
+    if (b >= 0) { close(b); unlink(bin); }
+}
+
 static void test_video(void)
 {
     static odji_canvas_shm_t frame;
@@ -281,6 +330,7 @@ int main(int argc, char **argv)
     }
 
     test_video();
+    test_video_sources();
     test_receiver();
     CHECK(am_fit_scale("ABC", 2, 1000) == 2, "fit keeps scale");
     CHECK(am_fit_scale("ABCDEFGHIJ", 4, 130) == 2, "fit shrinks");

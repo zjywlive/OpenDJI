@@ -446,6 +446,31 @@ static void test_push_cycle(void)
     CHECK(m.ion_frees == 4 && m.munmaps == 4);
 }
 
+static void test_push_strides(void)
+{
+    printf("[stride] padded NV12 rows and short source strides\n");
+    mock_t m; dji_vop_ops_t ops; dji_vop_cfg_t cfg; dji_vop_ctx_t ctx;
+    open_default(&m, &ops, &cfg);
+    CHECK(dji_vop_open(&ctx, &cfg) == 0);
+
+    const uint8_t y[] = { 1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8 };
+    const uint8_t uv[] = { 9, 10, 0, 0, 11, 12 };
+    const uint32_t argb[8] = { 0 };
+    CHECK(dji_vop_push_nv12(&ctx, y, 3, uv, 4, 2, 4, 0) == 0);
+    const uint8_t *dst = ctx.ring[0].vaddr;
+    /* 64-byte destination rows, UV starts after four Y rows. */
+    CHECK(dst[0] == 1 && dst[3 * 64 + 1] == 8);
+    CHECK(dst[4 * 64] == 9 && dst[5 * 64 + 1] == 12);
+
+    int before = m.n_log;
+    CHECK(dji_vop_push_argb(&ctx, argb, 1, 2, 4, 0) == DJI_VOP_ERR_EINVAL);
+    CHECK(dji_vop_push_nv12(&ctx, y, 1, uv, 2, 2, 4, 0) == DJI_VOP_ERR_EINVAL);
+    CHECK(dji_vop_push_nv12(&ctx, y, 2, uv, 1, 2, 4, 0) == DJI_VOP_ERR_EINVAL);
+    CHECK(m.n_log == before && ctx.frames_pushed == 1);
+    dji_vop_close(&ctx);
+    CHECK(m.open_fds == 0);
+}
+
 static void test_ring_exhaustion(void)
 {
     printf("[ring] no POP returns -> EAGAIN after 4 frames, in-flight buffers never reused\n");
@@ -585,6 +610,7 @@ int main(void)
     test_query_features();
     test_open_default();
     test_push_cycle();
+    test_push_strides();
     test_ring_exhaustion();
     test_fallback_plane();
     test_teardown_order();

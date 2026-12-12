@@ -625,6 +625,7 @@ int dji_vop_submit_slot(dji_vop_ctx_t *ctx, uint32_t slot_idx,
                         uint32_t frame_w, uint32_t frame_h, uint64_t timestamp_us);
 
 /* High-level push from an ARGB8888 framebuffer (e.g. fm_cvbs_demod_t::fb or 640x360 canvas).
+ * src_stride_px must be at least src_w pixels.
  * Converts on-the-fly to ctx->kapi_fmt (NV12, Y_ONLY, or ARGB8888) directly into the next
  * free ION ring buffer and submits it to the hardware VOP. */
 int dji_vop_push_argb(dji_vop_ctx_t *ctx,
@@ -632,7 +633,8 @@ int dji_vop_push_argb(dji_vop_ctx_t *ctx,
                       uint32_t src_w, uint32_t src_h,
                       uint64_t timestamp_us);
 
-/* High-level push from pre-formatted NV12 planes into the next free ION ring buffer. */
+/* High-level push from pre-formatted NV12 planes into the next free ION ring buffer.
+ * Both source strides must be at least w bytes (UV is interleaved). */
 int dji_vop_push_nv12(dji_vop_ctx_t *ctx,
                       const uint8_t *src_y, uint32_t src_y_stride,
                       const uint8_t *src_uv, uint32_t src_uv_stride,
