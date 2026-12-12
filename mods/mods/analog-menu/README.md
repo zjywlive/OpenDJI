@@ -25,9 +25,23 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   fine tune, AUTO search action, ALL 88 / COMMON 48. Channels found by the
   backend (`scan_mask` in `analog.status`) are underlined.
 - **Signal readout:** bars + dB, link/die/temperature strip.
-- **Stats page:** link, signal, die, temperature, frames, uptime, mode and a
-  stage table (RF/DFE/DEMOD/DECODE/DISPLAY). When the SDR backend has not
-  written `frames`/`uptime_s`, the page falls back to the live UI counters.
+- **AP8 latency** in ANALOG → SIGNAL defaults to NORMAL. LOW lets the AP8
+  decoder work on smaller blocks. OK saves `low_latency=1` and sends
+  `set-latency low` alone. BACK discards the pending change. The setting
+  also persists when using another route, where it has no effect.
+  On restart the daemon reads this preference from its IPC directory.
+  A command-line `--latency` value overrides that startup preference.
+- **Signal details** and **Stats** show synchronized fields per second,
+  canvas publications per second, the age of the last synchronized field,
+  the longest canvas gap, antenna switches, selected or combined lane,
+  and the two 0–100 quality estimates. The rates describe receiver work,
+  not display FPS. The AP8 latency value here comes from the daemon.
+  LIVE requires a synchronized field less than 250 ms old. HOLD indicates
+  a retained picture, SYNC reports a composite signal without a confirmed
+  fresh field, and NO VIDEO means no lock or held picture. Missing metrics
+  are shown as dashes. Empty or expired status files (over two seconds)
+  show NO DATA. Stale telemetry is hidden while the mode interlock retains
+  its last known state. Old capture counts never imply successful decoding.
 - **DVR:** source, quality, reception log, record and gallery actions; the
   RECORD row reads `recording` from `analog.status` and shows START/STOP, with
   a `REC` marker in the signal strip while recording.
@@ -43,7 +57,7 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   battery, overheat and pairing tones.
 - **BACKGROUND / SCREENSAVER:** cycle the pictures in
   `/data/local/tmp/odji/bg` and write `bg.conf` for `mod_background.so`.
-- **Settings** persisted as `key: value` in `/data/local/tmp/odji/analog.conf`.
+- **Settings** persisted as `key=value` in `/data/local/tmp/odji/analog.conf`.
 - Never suppresses a frame: the stock UI keeps drawing; `BACK` restores the
   exact pixels that were under the panel.
 - **Opt-in touch:** a tap selects, a second tap on the same row/tab/blade/cell
@@ -122,7 +136,7 @@ Verified on N3: `event1` reports `x 0..1919 y 0..1079`, a tap on
 | Blade | Tabs |
 |---|---|
 | **GOGGLE** | DISPLAY (theme, menu side, brightness, screen backlight, sounds, background, screensaver, debug), DVR (source, quality, reception log, record, gallery), SYSTEM (start-up, about, backend, stats, diagnostic capture, screenshot) |
-| **ANALOG** | CHANNEL (mode, band, channel, frequency, fine tune, auto search, search bands, standard), PICTURE (brightness, contrast, saturation, aspect, mirror, flip, 3 presets, reset), SIGNAL (antenna, demod route, gain, banner, signal readout, without signal, signal details), SYSTEM (back to digital, start-up, diagnostic capture) |
+| **ANALOG** | CHANNEL (mode, band, channel, frequency, fine tune, auto search, search bands, standard), PICTURE (brightness, contrast, saturation, aspect, mirror, flip, 3 presets, reset), SIGNAL (antenna, demod route, AP8 latency, gain, banner, signal readout, without signal, signal details), SYSTEM (back to digital, start-up, diagnostic capture) |
 | **AIR** | VIDEO (mode, bitrate, anti-flicker, rotate — read-only), RADIO (bind, channel page, TX power, max MCS — TX power/MCS read-only), INFO (model, SW, link) |
 
 Rows that need the backend are read-only or graceful placeholders until the
@@ -230,8 +244,9 @@ real switch, then writes `analog.status`. Actions:
 | `set-mode analog band R ch 3 freq 5732` | enable the internal SDR analog path |
 | `set-mode digital` | restore the stock digital path |
 | `set-standard 0/1/2` | AUTO / NTSC / PAL |
-| `set-antenna 0..8` | AUTO / ANT2 / ANT3 / RX0 / RX1 / MIMO / DIV / MIMO01 / COMBINE |
+| `set-antenna 0..23` | AUTO, fixed chains, two-chain MIMO/DIV/COMBINE modes, MRC |
 | `set-route 0..4` | HOST16 / HOST8 / AP8 / RAW / HOST16R |
+| `set-latency normal` / `set-latency low` | AP8 decoder timing |
 | `set-gain 0..10` | AUTO or fixed gain |
 | `search all` / `search common` | run the channel scan, fill `scan_mask` |
 | `record-toggle` | start/stop recording |

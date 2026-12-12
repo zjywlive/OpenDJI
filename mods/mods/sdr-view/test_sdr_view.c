@@ -10,8 +10,71 @@
 #define ODJI_SDR_VIEW_TEST
 #include "sdr_view.c"
 
+static void test_canvas_changes(void)
+{
+    char shm[] = "/tmp/odji_view_shmXXXXXX";
+    char bin[] = "/tmp/odji_view_binXXXXXX";
+    char replacement[] = "/tmp/odji_view_nextXXXXXX";
+    int b = mkstemp(bin), m = mkstemp(shm), n = mkstemp(replacement);
+    assert(b >= 0 && m >= 0 && n >= 0);
+    static odji_canvas_shm_t frame, snap;
+    sv_canvas_reader_t reader = {0};
+    frame.hdr.magic = SV_CANVAS_MAGIC;
+    frame.hdr.w = SV_CANVAS_W;
+    frame.hdr.h = SV_CANVAS_H;
+    frame.hdr.mode = 1;
+    frame.pixels[0] = 11;
+    assert(pwrite(b, &frame, sizeof frame, 0) == sizeof frame);
+    /* Legacy seq zero is a valid first frame. */
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 11);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+
+    frame.hdr.reserved[0] = 1;
+    frame.hdr.seq = 2;
+    frame.pixels[0] = 22;
+    assert(pwrite(m, &frame, sizeof frame, 0) == sizeof frame);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 22);
+    frame.pixels[0] = 33;
+    assert(pwrite(n, &frame, sizeof frame, 0) == sizeof frame);
+    assert(rename(replacement, shm) == 0);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 33);
+
+    /* A stopped shm writer leaves its last complete frame behind. */
+    frame.pixels[0] = 44;
+    assert(pwrite(b, &frame, sizeof frame, 0) == sizeof frame);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 44);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+    frame.hdr.seq = 3;
+    assert(pwrite(n, &frame, sizeof frame, 0) == sizeof frame);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+    assert(ftruncate(n, 0) == 0);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+    frame.hdr.seq = 2;
+    frame.pixels[0] = 55;
+    assert(pwrite(n, &frame, sizeof frame, 0) == sizeof frame);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 55);
+    /* Both files remain from an earlier session. Start with the newer one
+     * and avoid replaying the other on the next poll. */
+    const struct timespec old[2] = {{100, 0}, {100, 0}};
+    const struct timespec newer[2] = {{200, 0}, {200, 0}};
+    assert(futimens(n, old) == 0 && futimens(b, newer) == 0);
+    reader = (sv_canvas_reader_t){0};
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 44);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+    /* A producer restart may reuse both the inode and the sequence. */
+    frame.pixels[0] = 66;
+    assert(pwrite(b, &frame, sizeof frame, 0) == sizeof frame);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 66);
+    assert(unlink(shm) == 0 && unlink(bin) == 0);
+    assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
+    close(m);
+    close(b);
+    close(n);
+}
+
 int main(void)
 {
+    test_canvas_changes();
     sv_canvas_hdr_t h;
     memset(&h, 0, sizeof h);
     h.magic = SV_CANVAS_MAGIC;
@@ -127,8 +190,7 @@ int main(void)
         assert(odji_canvas_shm_read(&shm, &snap, 3) == -1);
 
         /* legacy compatibility: reserved[0]=0 means the old atomic-rename .bin
-         * producer; odji_canvas_shm_read is only used on the shm path, but the
-         * layout must stay identical to what sv_validate_canvas checks. */
+         * producer. Both formats must share the same header layout. */
         _Static_assert(sizeof(sv_canvas_hdr_t) == sizeof(odji_canvas_hdr_t),
                        "hdr layouts diverged");
     }

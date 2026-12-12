@@ -59,6 +59,10 @@ static void preview(int argc, char **argv)
     st.signal_db = -58;
     st.temp_c = 41;
     st.frames = 12345;
+    am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nrecording=0\nuptime_s=3600\ndie=Sparrow2-USB3-5G\n"
+                    "video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=49\n"
+                    "video_age_ms=17\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
+                    "quality0=89\nquality1=74\nlatency=low\n", &st);
     st.uptime_s = 3600;
     snprintf(st.die, sizeof st.die, "Sparrow2-USB3-5G");
     snprintf(st.air_model, sizeof st.air_model, "P1 AIR");
@@ -183,6 +187,65 @@ static void test_video(void)
     CHECK(am_present_due(1, 0, 0, 33), "menu-only cadence preserved");
 }
 
+static void test_receiver(void)
+{
+    am_settings_t s;
+    am_status_t st;
+    am_ui_t ui;
+    char data[1024];
+    am_settings_parse("route=2\n", &s);
+    CHECK(s.low_latency == 0, "old config keeps normal latency");
+    am_status_defaults(&st);
+    init_ui(&ui);
+    ui.blade = 1;
+    ui.tab[1] = 2;
+    ui.row[1] = 2;
+    CHECK(am_input(&ui, &s, &st, 28, 100, 1) == 0 && ui.editing, "latency edit");
+    am_input(&ui, &s, &st, 106, 101, 1);
+    CHECK(s.low_latency && ui.pending && !ui.action[0], "latency pending");
+    am_input(&ui, &s, &st, 158, 102, 1);
+    CHECK(!s.low_latency && !ui.action[0], "cancel latency");
+    for (int low = 1; low >= 0; low--) {
+        am_input(&ui, &s, &st, 28, 103, 1);
+        am_input(&ui, &s, &st, 105, 104, 1);
+        CHECK(am_input(&ui, &s, &st, 28, 105, 1) == 3 &&
+              !strcmp(ui.action, low ? "set-latency low" : "set-latency normal") &&
+              !ui.backend_dirty, "apply latency without re-tuning");
+        CHECK(am_settings_format(data, sizeof data, &s) < (int)sizeof data, "config fits");
+        am_settings_parse(data, &s);
+        CHECK(s.low_latency == low, "latency persisted");
+    }
+    am_status_parse("frames=999\narmed=1\nlink=1\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "NO DATA"), "legacy frames are not fresh video");
+    am_status_parse("cvbs=1\nvideo_live=1\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "SYNC"), "old live flag alone is not proof of freshness");
+    am_status_parse("video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=48\n"
+                    "video_age_ms=17\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
+                    "quality0=89\nquality1=74\nlatency=low\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "LIVE") && st.rx.field_hz == 50 &&
+          st.rx.canvas_hz == 48 && st.rx.max_gap_ms == 62 && st.rx.ant_switches == 3 &&
+          st.rx.lane == 2 && st.rx.quality0 == 89 && st.rx.quality1 == 74 &&
+          st.rx.low_latency == 1, "live receiver metrics");
+    am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nrecording=1\n"
+                    "video_live=1\nvideo_sticky=1\nvideo_age_ms=17\n", &st);
+    CHECK(st.fresh == (AM_LINK | AM_SIGNAL | AM_TEMP | AM_RECORDING), "only reported metrics visible");
+    am_age_rx(&st, 233);
+    CHECK(!strcmp(am_video_state(&st), "HOLD"), "stale picture enters hold");
+    am_age_rx(&st, 3000);
+    CHECK(!st.fresh && st.armed && st.link, "hide expired readings without clearing interlock");
+    CHECK(!strcmp(am_video_state(&st), "NO DATA") && st.rx.canvas_hz < 0,
+          "expired status clears receiver metrics");
+    am_status_parse("video_live=0\ncvbs=0\nvideo_sticky=0\nlatency=normal\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "NO VIDEO") && st.rx.low_latency == 0,
+          "no video");
+    am_status_parse("quality0=101\nquality1=\nrx_lane=9\nlatency=fake\n", &st);
+    CHECK(st.rx.quality0 == -1 && st.rx.quality1 == -1 && st.rx.lane == -1 &&
+          st.rx.low_latency == -1, "invalid diagnostics are unknown");
+    am_status_parse("", &st);
+    CHECK(!strcmp(am_video_state(&st), "NO DATA") && st.armed && st.link,
+          "empty update cannot clear existing interlock state or claim live video");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--render")) {
@@ -191,13 +254,14 @@ int main(int argc, char **argv)
     }
 
     test_video();
+    test_receiver();
     CHECK(am_fit_scale("ABC", 2, 1000) == 2, "fit keeps scale");
     CHECK(am_fit_scale("ABCDEFGHIJ", 4, 130) == 2, "fit shrinks");
     CHECK(am_fit_scale("ABCDEFGHIJ", 4, 10) == 1, "fit floor 1");
     CHECK(am_glyph('%') != am_glyph(' '), "percent glyph");
 
     /* Growing a tab must leave space for its own terminator. */
-    const int rows[3][4] = {{8, 5, 7, 0}, {8, 10, 7, 3}, {4, 4, 3, 0}};
+    const int rows[3][4] = {{8, 5, 7, 0}, {8, 10, 8, 3}, {4, 4, 3, 0}};
     for (int blade = 0; blade < 3; blade++) {
         for (int tab = 0; tab < am_tab_count(blade); tab++) {
             int n;
@@ -570,6 +634,25 @@ int main(int argc, char **argv)
         CHECK(hit.kind == AM_HIT_CELL && hit.index == 4 && hit.sub == 2,
               "hit channel cell");
 
+        /* The last SIGNAL row and the STATS footer stay reachable on small panels. */
+        for (int ph = 400; ph <= 900; ph += 50) {
+            am_theme_t small = ht;
+            small.panel = (am_rect_t){50, 20, 640, ph};
+            init_ui(&ui);
+            ui.blade = 1;
+            ui.tab[1] = 2;
+            CHECK(am_blade_rect(&small, 2, &br) &&
+                  br.x + br.w < small.panel.x + 640 - 58 - am_text_w("DIGITAL", am_nav_scale(&small)),
+                  "mode badge fits next to AIR");
+            int rowh = am_row_height(&small);
+            int last = 20 + 140 + 7 * rowh - 6;
+            CHECK(last + rowh <= 20 + ph - 116, "last row above signal strip");
+            hit = am_hit_test(&small, &ui, 80, last + rowh / 2);
+            CHECK(hit.kind == AM_HIT_ROW && hit.index == 7, "hit last signal row");
+            ui.stats = 1;
+            hit = am_hit_test(&small, &ui, 90, 20 + ph - 71);
+            CHECK(hit.kind == AM_HIT_BACK, "tap STATS back label");
+        }
         /* first tap selects, second activates */
         init_ui(&ui);
         ui.blade = 1;

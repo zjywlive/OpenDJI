@@ -6,7 +6,7 @@
  * collision:
  *   - NEVER overwrites odji_display_hook_set_pre_push (reserved for analog-menu).
  *   - Discovers exact 1920x1080 ARGB8888 dmabuf surfaces via /proc/self/maps
- *     (same safety check as analog-menu v0.3.0) and blits /data/local/tmp/odji/sdr-canvas.bin
+ *     (same safety check as analog-menu v0.3.0) and blits sdr-canvas.shm or sdr-canvas.bin
  *     (640x360 live RF spectrum + waterfall + Raceband scanner + FM baseband scope
  *     produced by s2_sdr_daemon) when ANALOG/SCAN mode is active and analog-on is absent.
  *   - Restores original pixels cleanly whenever switching back to DIGITAL mode
@@ -29,7 +29,6 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/mman.h>
 #include <dlfcn.h>
 
 #include "../../api.h"
@@ -110,20 +109,8 @@ static int sv_read_canvas_fd(int fd, void *dstbuf, size_t need)
     for (int attempt = 0; attempt < 3; attempt++) {
         sv_canvas_hdr_t h0;
         if (pread(fd, &h0, sizeof h0, 0) != (ssize_t)sizeof h0) break;
-        /* Legacy producer (reserved[0] != 1) wrote the whole file with an atomic
-         * rename, so there is nothing to tear; accept it as-is. */
-        if (h0.reserved[0] != 1u) {
-            size_t got = 0;
-            uint8_t *dst = (uint8_t *)dstbuf;
-            while (got < need) {
-                ssize_t n = pread(fd, dst + got, need - got, (off_t)got);
-                if (n <= 0) break;
-                got += (size_t)n;
-            }
-            if (got == need) ok = 0;
-            break;
-        }
-        if ((h0.seq & 1u) != 0u) continue;   /* writer active */
+        /* Legacy atomic-rename .bin files may carry odd sequence numbers. */
+        if (h0.reserved[0] == 1u && (h0.seq & 1u)) continue;
         size_t got = 0;
         uint8_t *dst = (uint8_t *)dstbuf;
         while (got < need) {
@@ -132,13 +119,85 @@ static int sv_read_canvas_fd(int fd, void *dstbuf, size_t need)
             got += (size_t)n;
         }
         if (got != need) break;
+        if (memcmp(dstbuf, &h0, sizeof h0) != 0) continue;
+        if (h0.reserved[0] != 1u) return 0;
         sv_canvas_hdr_t h1;
         if (pread(fd, &h1, sizeof h1, 0) != (ssize_t)sizeof h1) break;
-        if (h1.seq != h0.seq || (h1.seq & 1u) != 0u) continue;  /* torn */
+        if (memcmp(&h1, &h0, sizeof h0) != 0) continue;  /* torn */
         ok = 0;
         break;
     }
     return ok;
+}
+
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    struct timespec modified;
+    uint32_t seq;
+    int valid;
+} sv_frame_id_t;
+
+typedef struct {
+    sv_frame_id_t shm, bin;
+} sv_canvas_reader_t;
+
+/* Re-open both names so rename, late startup and switching producers work.
+ * A mapped file can SIGBUS if truncated even immediately after fstat. Use
+ * bounded pread for both formats, copying pixels only for a changed frame. */
+static int sv_open_changed(const char *path, int shm, sv_frame_id_t *last,
+                           sv_frame_id_t *next)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    struct stat st;
+    sv_canvas_hdr_t h;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(odji_canvas_shm_t) ||
+        (shm && st.st_size != (off_t)sizeof(odji_canvas_shm_t))) {
+        last->valid = 0;
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+#ifdef __APPLE__
+    struct timespec modified = st.st_mtimespec;
+#else
+    struct timespec modified = st.st_mtim;
+#endif
+    if (pread(fd, &h, sizeof h, 0) != sizeof h ||
+        !sv_validate_canvas(&h, sizeof(odji_canvas_shm_t)) ||
+        (shm && h.reserved[0] != 1u) ||
+        (h.reserved[0] == 1u && (h.seq & 1u)) ||
+        (last->valid && last->dev == st.st_dev && last->ino == st.st_ino &&
+         last->seq == h.seq && last->modified.tv_sec == modified.tv_sec &&
+         last->modified.tv_nsec == modified.tv_nsec)) {
+        close(fd);
+        return -1;
+    }
+    *next = (sv_frame_id_t){st.st_dev, st.st_ino, modified, h.seq, 1};
+    return fd;
+}
+
+static int sv_read_canvas(sv_canvas_reader_t *reader, const char *shm,
+                          const char *bin, odji_canvas_shm_t *dst)
+{
+    sv_frame_id_t m, b;
+    int mf = sv_open_changed(shm, 1, &reader->shm, &m);
+    int bf = sv_open_changed(bin, 0, &reader->bin, &b);
+    if (mf < 0 && bf < 0) return -1;
+    /* On startup both paths can contain a frame. Remember both so the
+     * inactive one cannot replay its old frame on the following tick. */
+    int use_shm = bf < 0 || (mf >= 0 &&
+        (m.modified.tv_sec > b.modified.tv_sec ||
+         (m.modified.tv_sec == b.modified.tv_sec && m.modified.tv_nsec >= b.modified.tv_nsec)));
+    int r = sv_read_canvas_fd(use_shm ? mf : bf, dst, sizeof *dst);
+    if (mf >= 0) close(mf);
+    if (bf >= 0) close(bf);
+    if (r || !sv_validate_canvas(&dst->hdr, sizeof *dst) ||
+        (use_shm && dst->hdr.reserved[0] != 1u)) return -1;
+    if (mf >= 0) reader->shm = m;
+    if (bf >= 0) reader->bin = b;
+    (use_shm ? &reader->shm : &reader->bin)->seq = dst->hdr.seq;
+    return 0;
 }
 
 /* True when two surface snapshots describe a different set of mappings.
@@ -213,44 +272,6 @@ static int sv_find_surfaces(void)
     return g_nsurf;
 }
 
-/* Shared-memory canvas (POC 1.6): map sdr-canvas.shm once at startup and snap
- * complete frames out of it with plain loads — no 921 KB pread per poll.  If
- * the file is absent (older daemon) the mod falls back to the .bin fd path. */
-static volatile const odji_canvas_shm_t *g_shm_canvas;
-
-static int sv_shm_init(void)
-{
-    int fd = open(SV_CANVAS_SHM, O_RDONLY);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size != (off_t)sizeof(odji_canvas_shm_t)) {
-        close(fd);
-        return -1;
-    }
-    void *m = mmap(NULL, sizeof(odji_canvas_shm_t), PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return -1;
-    g_shm_canvas = (volatile const odji_canvas_shm_t *)m;
-    return 0;
-}
-
-static int sv_read_canvas(void)
-{
-    if (g_shm_canvas) {
-        int r = odji_canvas_shm_read(g_shm_canvas, &g_canvas, 3);
-        if (r != 0) return -1;
-        if (!sv_validate_canvas(&g_canvas.hdr, sizeof(g_canvas))) return -1;
-        return 0;
-    }
-    int fd = open(SV_CANVAS_PATH, O_RDONLY);
-    if (fd < 0) return -1;
-    int r = sv_read_canvas_fd(fd, &g_canvas, sizeof(g_canvas));
-    close(fd);
-    if (r != 0) return -1;
-    if (!sv_validate_canvas(&g_canvas.hdr, sizeof(g_canvas))) return -1;
-    return 0;
-}
-
 /* Minimal raw Linux input_event struct for long-press BACK (>1.2 s) toggle of analog-on */
 struct sv_input_event {
     long tv_sec;
@@ -298,8 +319,6 @@ static void *sv_worker_main(void *arg)
     sleep(3); /* allow dji_glasses + display-hook to settle */
     g_repush = (int (*)(void))dlsym(RTLD_DEFAULT, "odji_display_hook_repush");
     int ns = sv_find_surfaces();
-    if (sv_shm_init() == 0) sv_log("canvas: shared-memory mmap ok");
-    else                     sv_log("canvas: no shm, using sdr-canvas.bin");
     sv_log("online: surfaces=%d repush=%p", ns, (void *)g_repush);
 
     int evfds[2];
@@ -307,7 +326,7 @@ static void *sv_worker_main(void *arg)
     evfds[1] = open("/dev/input/event3", O_RDONLY | O_NONBLOCK);
     long back_down = 0;
     int back_trig = 0;
-    uint32_t last_seq = 0;
+    sv_canvas_reader_t reader = {0};
     long last_scan = sv_now_ms();
 
     while (g_run) {
@@ -315,7 +334,7 @@ static void *sv_worker_main(void *arg)
 
         if (sv_file_exists(SV_DISABLE_FLAG) || sv_file_exists(SV_ANALOG_ON) ||
             sv_file_exists(SV_DIR "/video-on")) {
-            last_seq = 0;
+            reader = (sv_canvas_reader_t){0};
             usleep(60000);
             continue;
         }
@@ -332,14 +351,13 @@ static void *sv_worker_main(void *arg)
             sv_find_surfaces();
             last_scan = now;
             if (sv_surfaces_differ(before, before_n, g_surfs, g_nsurf)) {
+                reader = (sv_canvas_reader_t){0};
                 usleep(50000);
                 continue;
             }
         }
-        if (g_nsurf > 0 && sv_read_canvas() == 0) {
-            if ((g_canvas.hdr.mode == 1u || g_canvas.hdr.mode == 2u) &&
-                g_canvas.hdr.seq != last_seq) {
-                last_seq = g_canvas.hdr.seq;
+        if (g_nsurf > 0 && sv_read_canvas(&reader, SV_CANVAS_SHM, SV_CANVAS_PATH, &g_canvas) == 0) {
+            if (g_canvas.hdr.mode == 1u || g_canvas.hdr.mode == 2u) {
                 for (int i = 0; i < g_nsurf; i++) {
                     sv_blit_2x_centered(g_surfs[i], SV_FRAME_W, SV_FRAME_H,
                                         g_canvas.pixels, (int)SV_CANVAS_W, (int)SV_CANVAS_H);
@@ -347,11 +365,7 @@ static void *sv_worker_main(void *arg)
                 if (g_repush) g_repush();
             }
         }
-        usleep(16000); /* 60 Hz poll: keep up with the daemon's ~33 Hz canvas */
-    }
-    if (g_shm_canvas) {
-        munmap((void *)g_shm_canvas, sizeof *g_shm_canvas);
-        g_shm_canvas = NULL;
+        usleep(16000); /* Poll at roughly 60 Hz. */
     }
     if (evfds[0] >= 0) close(evfds[0]);
     if (evfds[1] >= 0) close(evfds[1]);

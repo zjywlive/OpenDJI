@@ -13,7 +13,7 @@
  *   - a stats page
  *   - pending-value editing ("OK sends it") and a 15 s trial for risky changes
  *   - role-based themes (text/data/accent/ground/quiet) with hot reload
- *   - settings persisted as key:value in /data/local/tmp/odji/analog.conf
+ *   - settings persisted as key=value in /data/local/tmp/odji/analog.conf
  *
  * The actual SDR switch is a backend action: the mod appends lines to
  * /data/local/tmp/odji/analog.cmd and reads /data/local/tmp/odji/analog.status.
@@ -123,8 +123,9 @@ typedef struct {
     int aspect;        /* 0 4:3, 1 16:9, 2 ZOOM */
     int mirror, flip;
     int antenna;       /* 0 AUTO, 1 ANT2, 2 ANT3, 3 RX0, 4 RX1, 5 MIMO, 6 DIV,
-                        * 7 MIMO01, 8 COMBINE, 9..22 every other pair/role */
-    int route;         /* 0 HOST16, 1 HOST8, 2 AP8, 3 RAW */
+                        * 7 MIMO01, 8 COMBINE, 9..22 other pairs, 23 MRC */
+    int route;         /* 0 HOST16, 1 HOST8, 2 AP8, 3 RAW, 4 HOST16R */
+    int low_latency;   /* AP8 only, 0 NORMAL, 1 LOW */
     int gain;          /* 0 AUTO, 1..10 */
     int preset_slot;   /* 0..2 */
     int dvr_quality;   /* 4/6/8 Mbit/s */
@@ -133,7 +134,22 @@ typedef struct {
     char bg_idle[64];
 } am_settings_t;
 
+/* A missing receiver metric is -1. Do not infer video from RF power or
+ * from the legacy frames counter, which also counts non-video updates. */
 typedef struct {
+    int live, sticky, cvbs, field_hz, canvas_hz, age_ms, max_gap_ms;
+    int ant_switches, lane, quality0, quality1, low_latency;
+} am_rx_metrics_t;
+
+/* Display only values from the current snapshot. Keep the last known
+ * interlock state independently, even when the status file disappears. */
+enum {
+    AM_LINK = 1, AM_SIGNAL = 2, AM_RADIO = 4, AM_TEMP = 8,
+    AM_UPTIME = 16, AM_RECORDING = 32
+};
+typedef struct {
+    am_rx_metrics_t rx;
+    unsigned fresh;
     int  link, armed, signal_db, temp_c, frames, uptime_s;
     int  recording;      /* DVR recording state, if the backend reports it */
     char die[32];
@@ -646,6 +662,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     am_get_int(text, "flip", &s->flip);
     am_get_int(text, "antenna", &s->antenna);
     am_get_int(text, "route", &s->route);
+    am_get_int(text, "low_latency", &s->low_latency);
     am_get_int(text, "gain", &s->gain);
     am_get_int(text, "preset_slot", &s->preset_slot);
     am_get_int(text, "dvr_quality", &s->dvr_quality);
@@ -679,6 +696,7 @@ void am_settings_parse(const char *text, am_settings_t *s)
     s->flip = am_clampi(s->flip, 0, 1);
     s->antenna = am_clampi(s->antenna, 0, 23);
     s->route = am_clampi(s->route, 0, 4);
+    s->low_latency = s->low_latency == 1;
     s->gain = am_clampi(s->gain, 0, 10);
     s->preset_slot = am_clampi(s->preset_slot, 0, 2);
     /* Only 4/6/8 are valid; snap a hand-edited value to the nearest. */
@@ -710,20 +728,70 @@ int am_settings_format(char *out, size_t n, const am_settings_t *s)
         "standard=%d\nscan_bands=%d\nbanner=%d\nsignal_readout=%d\n"
         "without_signal=%d\nmenu_side=%d\nstartup=%d\ntheme=%s\ntheme_idx=%d\n"
         "dvr_source=%d\ndvr_log=%d\ndebug=%d\nbrightness=%d\nscreen_bright=%d\ncontrast=%d\n"
-        "saturation=%d\naspect=%d\nmirror=%d\nflip=%d\nantenna=%d\nroute=%d\ngain=%d\n"
+        "saturation=%d\naspect=%d\nmirror=%d\nflip=%d\nantenna=%d\nroute=%d\nlow_latency=%d\ngain=%d\n"
         "preset_slot=%d\ndvr_quality=%d\nsounds=%d\nbg_home=%s\nbg_idle=%s\n",
         s->mode, AM_BANDS[s->band], s->channel, s->freq_mhz, fine,
         s->standard, s->scan_bands, s->banner, s->signal_readout,
         s->without_signal, s->menu_side, s->startup, s->theme, s->theme_idx,
         s->dvr_source, s->dvr_log, s->debug, s->brightness, s->screen_bright,
         s->contrast, s->saturation, s->aspect, s->mirror, s->flip,
-        s->antenna, s->route, s->gain,
+        s->antenna, s->route, s->low_latency, s->gain,
         s->preset_slot, s->dvr_quality, s->sounds, s->bg_home, s->bg_idle);
+}
+
+static int am_metric(const char *text, const char *key, int max)
+{
+    const char *p = am_find_key(text, key);
+    if (!p || *p < '0' || *p > '9') return -1;
+    char *end;
+    long v = strtol(p, &end, 10);
+    if ((*end && *end != '\n' && *end != '\r') || v < 0 || v > max) return -1;
+    return (int)v;
+}
+
+static am_rx_metrics_t am_rx_parse(const char *text)
+{
+    char latency[16] = "";
+    am_get_str(text, "latency", latency, sizeof latency);
+    return (am_rx_metrics_t){
+        .live = am_metric(text, "video_live", 1),
+        .sticky = am_metric(text, "video_sticky", 1),
+        .cvbs = am_metric(text, "cvbs", 1),
+        .field_hz = am_metric(text, "field_hz", 1000),
+        .canvas_hz = am_metric(text, "canvas_hz", 1000),
+        .age_ms = am_metric(text, "video_age_ms", INT32_MAX),
+        .max_gap_ms = am_metric(text, "max_gap_ms", INT32_MAX),
+        .ant_switches = am_metric(text, "ant_switches", INT32_MAX),
+        .lane = am_metric(text, "rx_lane", 2),
+        .quality0 = am_metric(text, "quality0", 100),
+        .quality1 = am_metric(text, "quality1", 100),
+        .low_latency = !strcmp(latency, "low") ? 1 : !strcmp(latency, "normal") ? 0 : -1,
+    };
+}
+
+/* Re-reading a status file must not reset the age of the last video. */
+static void am_age_rx(am_status_t *st, long elapsed_ms)
+{
+    if (elapsed_ms < 0 || elapsed_ms > 2000) {
+        st->rx = am_rx_parse("");
+        st->fresh = 0;
+    } else if (st->rx.age_ms >= 0 && st->rx.age_ms <= INT32_MAX - elapsed_ms)
+        st->rx.age_ms += (int)elapsed_ms;
+}
+
+static const char *am_video_state(const am_status_t *st)
+{
+    const am_rx_metrics_t *rx = &st->rx;
+    if (rx->live == 1 && rx->age_ms >= 0 && rx->age_ms < 250) return "LIVE";
+    if (rx->sticky == 1 && rx->age_ms >= 0) return "HOLD";
+    if (rx->cvbs == 1) return "SYNC";
+    return rx->live == 0 || rx->cvbs == 0 ? "NO VIDEO" : "NO DATA";
 }
 
 void am_status_defaults(am_status_t *st)
 {
     memset(st, 0, sizeof *st);
+    st->rx = am_rx_parse("");
     st->signal_db = -90;
     snprintf(st->die, sizeof st->die, "-");
     snprintf(st->air_model, sizeof st->air_model, "-");
@@ -737,21 +805,25 @@ void am_status_parse(const char *text, am_status_t *st)
     /* Merge into the last known good status. A backend that truncates and
      * rewrites analog.status can be read mid-write; resetting to defaults
      * would briefly clear "armed" and defeat the interlock. */
+    /* These diagnostics are a single snapshot. Never combine new flags
+     * with an old age or old signal quality. */
+    st->rx = am_rx_parse(text);
+    st->fresh = 0;
     am_status_t n = *st;
     int any = 0;
-    if (am_get_int(text, "link", &n.link) == 0) any = 1;
+    if (am_get_int(text, "link", &n.link) == 0) n.fresh |= AM_LINK;
     if (am_get_int(text, "armed", &n.armed) == 0) any = 1;
-    if (am_get_int(text, "signal_db", &n.signal_db) == 0) any = 1;
-    if (am_get_int(text, "temp_c", &n.temp_c) == 0) any = 1;
+    if (am_get_int(text, "signal_db", &n.signal_db) == 0) n.fresh |= AM_SIGNAL;
+    if (am_get_int(text, "temp_c", &n.temp_c) == 0) n.fresh |= AM_TEMP;
     if (am_get_int(text, "frames", &n.frames) == 0) any = 1;
-    if (am_get_int(text, "uptime_s", &n.uptime_s) == 0) any = 1;
-    if (am_get_int(text, "recording", &n.recording) == 0) any = 1;
-    if (am_get_str(text, "die", n.die, sizeof n.die) == 0) any = 1;
+    if (am_get_int(text, "uptime_s", &n.uptime_s) == 0) n.fresh |= AM_UPTIME;
+    if (am_get_int(text, "recording", &n.recording) == 0) n.fresh |= AM_RECORDING;
+    if (am_get_str(text, "die", n.die, sizeof n.die) == 0) n.fresh |= AM_RADIO;
     if (am_get_str(text, "air_model", n.air_model, sizeof n.air_model) == 0) any = 1;
     if (am_get_str(text, "air_sw", n.air_sw, sizeof n.air_sw) == 0) any = 1;
     if (am_get_str(text, "air_hw", n.air_hw, sizeof n.air_hw) == 0) any = 1;
     if (am_get_str(text, "scan_mask", n.scan_mask, sizeof n.scan_mask) == 0) any = 1;
-    if (!any) return;   /* empty or unreadable: keep the previous values */
+    if (!any && !n.fresh) return;   /* empty or unreadable: keep the previous values */
     n.signal_db = am_clampi(n.signal_db, -120, 0);
     *st = n;
 }
@@ -925,7 +997,7 @@ enum {
     R_STANDARD,
     R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
     R_PRESET_SAVE, R_PRESET_LOAD, R_RESET,
-    R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
+    R_ANTENNA, R_ROUTE, R_LATENCY, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
     R_SIGNAL_DETAILS,
     R_BACK_DIGITAL,
     R_AIR_VIDEO, R_AIR_BITRATE, R_AIR_ANTIFLICKER, R_AIR_ROTATE,
@@ -976,13 +1048,14 @@ static am_rowdesc_t am_row_desc(int id)
     case R_PRESET_SAVE: return (am_rowdesc_t){"SAVE PRESET", "Keep the picture settings in the chosen slot.", 1};
     case R_PRESET_LOAD: return (am_rowdesc_t){"LOAD PRESET", "Restore the picture settings from the slot.", 1};
     case R_RESET: return (am_rowdesc_t){"RESET PICTURE", "Put the picture settings back to defaults.", 1};
-    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO scans all chains; ANT2/ANT3/RX0/RX1 fix one (RX0/RX1 = G3). Every 2-chain pair is available as MIMOxx (capture both), DIVxx (pick the stronger lane) and COMBINExx (phase-aligned sum); xx = 01/02/03/12/13/23. MRC weights ANT2+3 on HOST16.", 0};
+    case R_ANTENNA: return (am_rowdesc_t){"ANTENNA", "AUTO tries another antenna after video loss. DIV selects by quality. MRC combines ANT2+3 on HOST16.", 0};
     case R_ROUTE: return (am_rowdesc_t){"DEMOD ROUTE", "HOST16 = raw I/Q to E3T, HOST8 = int8 I/Q, AP8 = on-AP FM-S8, RAW = capture only.", 0};
+    case R_LATENCY: return (am_rowdesc_t){"AP8 LATENCY", "LOW processes smaller blocks. NORMAL uses the full response. AP8 only.", 0};
     case R_GAIN: return (am_rowdesc_t){"GAIN", "AUTO, or 1-10 for very close transmitters.", 0};
     case R_BANNER: return (am_rowdesc_t){"BANNER", "OFF, BRIEF (4 s after a change) or ALWAYS.", 0};
     case R_SIGNAL_READOUT: return (am_rowdesc_t){"SIGNAL READOUT", "Bars, dB (C/N), or both.", 0};
     case R_WITHOUT: return (am_rowdesc_t){"WITHOUT SIGNAL", "STATIC, BLACK or LAST PICTURE.", 0};
-    case R_SIGNAL_DETAILS: return (am_rowdesc_t){"SIGNAL DETAILS", "Show level, lock, antenna use and drops.", 1};
+    case R_SIGNAL_DETAILS: return (am_rowdesc_t){"SIGNAL DETAILS", "See video sync, field rate, canvas updates, gaps and antenna quality.", 1};
     case R_BACK_DIGITAL: return (am_rowdesc_t){"BACK TO DIGITAL", "Leave analog mode and restore the stock path.", 1};
     case R_AIR_VIDEO: return (am_rowdesc_t){"VIDEO MODE", "Air unit video mode (read-only here).", 2};
     case R_AIR_BITRATE: return (am_rowdesc_t){"MAX BITRATE", "Air unit bitrate (read-only here).", 2};
@@ -1012,7 +1085,7 @@ static const int AM_TAB_ANALOG[][11] = {
      R_STANDARD, -1},
     {R_BRIGHT, R_CONTRAST, R_SAT, R_ASPECT, R_MIRROR, R_FLIP, R_PRESET_SLOT,
      R_PRESET_SAVE, R_PRESET_LOAD, R_RESET, -1},
-    {R_ANTENNA, R_ROUTE, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
+    {R_ANTENNA, R_ROUTE, R_LATENCY, R_GAIN, R_BANNER, R_SIGNAL_READOUT, R_WITHOUT,
      R_SIGNAL_DETAILS, -1},
     {R_BACK_DIGITAL, R_STARTUP, R_DIAG, -1},
 };
@@ -1061,10 +1134,23 @@ static const char *am_tab_name(int blade, int tab)
 
 /* ---- shared layout: used by both the renderer and the touch hit-test ---- */
 
+/* Drawing and touch hit-testing must agree down to the minimum 640x400 panel. */
+static int am_nav_scale(const am_theme_t *t)
+{
+    /* Reserve the wordmark, blade padding, eight pixels of space, and
+     * room for the wider DIGITAL badge. Glyphs are six pixels per unit. */
+    return am_clampi((t->panel.w - 466) / (6 * (15 + 7)), 1, t->font_scale);
+}
+
+static int am_row_height(const am_theme_t *t)
+{
+    return am_clampi((t->panel.h - 140 - 116) / 8, 18, 62);
+}
+
 static int am_blade_rect(const am_theme_t *t, int i, am_rect_t *out)
 {
     static const char *const blades[] = {"GOGGLE", "ANALOG", "AIR"};
-    int sc = t->font_scale;
+    int sc = am_nav_scale(t);
     int bx = t->panel.x + 180;
     for (int k = 0; k < 3; k++) {
         int bw = am_text_w(blades[k], sc + 1) + 30;
@@ -1082,7 +1168,7 @@ static int am_blade_rect(const am_theme_t *t, int i, am_rect_t *out)
 
 static int am_tab_rect(const am_theme_t *t, int blade, int i, am_rect_t *out)
 {
-    int sc = t->font_scale;
+    int sc = am_nav_scale(t);
     int tx = t->panel.x + 28;
     int n = am_tab_count(blade);
     for (int k = 0; k < n; k++) {
@@ -1200,6 +1286,7 @@ static int am_row_value(int id, const am_settings_t *s, const am_status_t *st,
         snprintf(buf, n, "%s", v[s->antenna]);
         return 0;
     }
+    case R_LATENCY: snprintf(buf, n, "%s", s->low_latency ? "LOW" : "NORMAL"); return 0;
     case R_ROUTE: {
         const char *v[] = {"HOST16", "HOST8", "AP8", "RAW", "HOST16R"};
         snprintf(buf, n, "%s", v[s->route]);
@@ -1262,9 +1349,14 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
 {
     char buf[96];
     am_rect(fb, stride, x, y, w, 1, t->line);
+    if (!(st->fresh & AM_LINK) || !(st->fresh & AM_TEMP) ||
+        (st->link && !(st->fresh & AM_SIGNAL))) {
+        am_text(fb, stride, x + 4, y + 8, "NO DATA", t->font_scale, t->quiet);
+        return;
+    }
     if (!st->link) {
         snprintf(buf, sizeof buf, "NO LINK   RADIO %s   TEMP %d C",
-                 st->die, st->temp_c);
+                 (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
         int sc = am_fit_scale(buf, t->font_scale, w - 8);
         am_text(fb, stride, x + 4, y + 8, "NO LINK", sc, t->accent);
         am_text(fb, stride, x + 4 + am_text_w("NO LINK   ", sc), y + 8,
@@ -1273,15 +1365,15 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
     }
     if (s->signal_readout == 0)
         snprintf(buf, sizeof buf, "LINK %s   RADIO %s   TEMP %d C",
-                 st->link ? "UP" : "-", st->die, st->temp_c);
+                 "UP", (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
     else
         snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   RADIO %s   TEMP %d C",
-                 st->link ? "UP" : "-", st->signal_db, st->die, st->temp_c);
+                 "UP", st->signal_db, (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
     /* leave room on the right for the REC marker and the signal bars */
     int ssc = am_fit_scale(buf, t->font_scale,
                            w - 100 - am_text_w("REC", t->font_scale));
     am_text(fb, stride, x + 4, y + 8, buf, ssc, t->quiet);
-    if (st->recording)
+    if ((st->fresh & AM_RECORDING) && st->recording)
         am_text(fb, stride, x + w - 70 - am_text_w("REC", ssc) - 14,
                 y + 8, "REC", ssc, t->accent);
     if (s->signal_readout != 1)
@@ -1342,66 +1434,60 @@ static void am_draw_channel_panel(uint32_t *fb, int stride,
     am_text(fb, stride, x + 28, y + 70 + 11 * ch + 12, buf, sc, t->data);
 }
 
-static unsigned long g_frames;   /* UI frames composited by this mod */
-static long g_start_ms;           /* monotonic start, for the UI uptime */
-static long am_now_ms(void);
+static void am_stats_pair(uint32_t *fb, int stride, const am_theme_t *t,
+                          int x, int y, int w, int sc,
+                          const char *label, const char *value, uint32_t color)
+{
+    while (sc > 1 && am_text_w(label, sc) + am_text_w(value, sc) + 12 > w) sc--;
+    am_text(fb, stride, x, y, label, sc, t->quiet);
+    am_text(fb, stride, x + w - am_text_w(value, sc), y, value, sc, color);
+}
 
 static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
                           const am_settings_t *s, const am_status_t *st,
                           int x, int y, int w, int h)
 {
-    int sc = t->font_scale;
-    int ry = y + 24;
-    (void)h;
-    char buf[128];
-    am_text(fb, stride, x + 28, ry, "LIVE STATS", sc + 1, t->text);
-    ry += 50;
-    const char *labels[] = {"LINK", "SIGNAL", "RADIO", "TEMP", "FRAMES",
-                            "UPTIME", "MODE", "DVR"};
+    const am_rx_metrics_t *rx = &st->rx;
+    const char *labels[] = {"LINK", "SIGNAL", "RADIO", "TEMP", "UPTIME", "MODE", "DVR", "AP8 LATENCY"};
+    const char *metrics[] = {"VIDEO", "FIELDS/S", "CANVAS/S", "AGE MS", "MAX GAP MS", "RX LANE", "QUALITY 0/1", "SWITCHES"};
+    const unsigned need[] = {AM_LINK, AM_LINK | AM_SIGNAL, AM_RADIO, AM_TEMP, AM_UPTIME, 0, AM_RECORDING, 0};
+    const int values[] = {-1, rx->field_hz, rx->canvas_hz, rx->age_ms, rx->max_gap_ms, rx->lane, -1, rx->ant_switches};
+    int slot = (h - 124) / 9;  /* protect the signal strip and footer */
+    if (slot < 9 || w < 640) return;
+    int sc = am_clampi((slot - 4) / 7, 1, t->font_scale);
+    int col = (w - 96) / 2, top = y + slot / 4;
+    am_text(fb, stride, x + 32, top, "LIVE STATS", sc + (slot >= 32), t->text);
+    am_text(fb, stride, x + w / 2 + 16, top, "RECEIVER", sc + (slot >= 32), t->text);
+    am_rect(fb, stride, x + w / 2, y + 4, 1, 9 * slot, t->line);
     for (int i = 0; i < 8; i++) {
+        int ry = top + (i + 1) * slot;
+        char buf[64] = "-";
         switch (i) {
         case 0: snprintf(buf, sizeof buf, "%s", st->link ? "UP" : "-"); break;
-        case 1:
-            if (st->link) snprintf(buf, sizeof buf, "%d DB", st->signal_db);
-            else snprintf(buf, sizeof buf, "NO LINK");
-            break;
+        case 1: if (st->link) snprintf(buf, sizeof buf, "%d DB", st->signal_db); break;
         case 2: snprintf(buf, sizeof buf, "%s", st->die); break;
         case 3: snprintf(buf, sizeof buf, "%d C", st->temp_c); break;
-        /* The SDR backend reports its own counters; when it is not running
-         * (or has not written analog.status yet) show the live UI numbers
-         * instead of a misleading 0. */
-        case 4:
-            snprintf(buf, sizeof buf, "%lu",
-                     st->frames > 0 ? (unsigned long)st->frames : g_frames);
-            break;
-        case 5: {
-            long up = st->uptime_s > 0 ? st->uptime_s
-                                       : (am_now_ms() - g_start_ms) / 1000;
-            snprintf(buf, sizeof buf, "%ld S", up > 0 ? up : 0);
+        case 4: snprintf(buf, sizeof buf, "%d S", st->uptime_s); break;
+        case 5: snprintf(buf, sizeof buf, "%s", s->mode ? "ANALOG" : "DIGITAL"); break;
+        case 6: snprintf(buf, sizeof buf, "%s", st->recording ? "REC" : "OFF"); break;
+        case 7:
+            if (rx->low_latency >= 0)
+                snprintf(buf, sizeof buf, "%s", rx->low_latency ? "LOW" : "NORMAL");
             break;
         }
-        case 6: snprintf(buf, sizeof buf, "%s", s->mode ? "ANALOG" : "DIGITAL"); break;
-        default: snprintf(buf, sizeof buf, "%s", st->recording ? "REC" : "OFF"); break;
-        }
-        am_text(fb, stride, x + 40, ry, labels[i], sc, t->quiet);
-        am_text(fb, stride, x + w - 40 - am_text_w(buf, sc), ry, buf, sc,
-                t->data);
-        ry += 40;
-    }
-    am_text(fb, stride, x + 40, ry + 20, "STAGES", sc, t->quiet);
-    const char *stages[] = {"RF", "DFE", "DEMOD", "DECODE", "DISPLAY"};
-    /* Derived from the status we have; the backend does not report a stage
-     * table yet. DISPLAY is OK because this menu is being drawn. */
-    const char *state[5];
-    state[0] = st->link ? "RX" : "-";
-    state[1] = st->signal_db > -90 ? "OK" : "-";
-    state[2] = st->frames > 0 ? "OK" : "-";
-    state[3] = st->frames > 0 ? "OK" : "-";
-    state[4] = "OK";
-    for (int i = 0; i < 5; i++) {
-        am_text(fb, stride, x + 60 + i * 150, ry + 60, stages[i], sc, t->data);
-        am_text(fb, stride, x + 60 + i * 150, ry + 92, state[i], sc,
-                state[i][0] == '-' ? t->quiet : t->accent);
+        if ((st->fresh & need[i]) != need[i]) snprintf(buf, sizeof buf, "-");
+        am_stats_pair(fb, stride, t, x + 32, ry, col, sc, labels[i], buf, t->data);
+        if (i == 0) snprintf(buf, sizeof buf, "%s", am_video_state(st));
+        else if (i == 5 && rx->lane == 2) snprintf(buf, sizeof buf, "COMBINED");
+        else if (i == 6) {
+            char a[12] = "-", b[12] = "-";
+            if (rx->quality0 >= 0) snprintf(a, sizeof a, "%d", rx->quality0);
+            if (rx->quality1 >= 0) snprintf(b, sizeof b, "%d", rx->quality1);
+            snprintf(buf, sizeof buf, "%s / %s", a, b);
+        } else if (values[i] >= 0) snprintf(buf, sizeof buf, "%d", values[i]);
+        else snprintf(buf, sizeof buf, "-");
+        am_stats_pair(fb, stride, t, x + w / 2 + 16, ry, col, sc, metrics[i], buf,
+                      i == 0 ? t->accent : t->data);
     }
 }
 
@@ -1514,7 +1600,7 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
                          const am_settings_t *s, const am_status_t *st,
                          const am_ui_t *ui, int x, int y, int w, int h)
 {
-    int sc = t->font_scale;
+    int sc = am_nav_scale(t);
     static const char *const blades[] = {"GOGGLE", "ANALOG", "AIR"};
 
     /* blade bar (to the right of the ODJI wordmark) */
@@ -1586,7 +1672,9 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
     int sel = valid ? am_clampi(rowsel, 0, count - 1) : -1;
     int first = (valid && sel > 7) ? sel - 7 : 0;
     int ry = y + 140;
-    const int rowh = 62;
+    const int rowh = am_row_height(t);
+    sc = am_clampi((rowh - 8) / 7, 1, sc);
+    int inset = am_clampi((rowh - 7 * sc) / 2 - 6, -2, 8);
     for (int i = first; i < count && i < first + 8; i++) {
         int id = rows[i];
         am_rowdesc_t d = am_row_desc(id);
@@ -1596,19 +1684,19 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
                           t->accent, 34);
             am_rect(fb, stride, x + 24, ry - 6, 5, rowh - 6, t->accent);
         }
-        am_text(fb, stride, x + 44, ry + 8, d.label, sc,
+        am_text(fb, stride, x + 44, ry + inset, d.label, sc,
                 srow ? t->text : t->quiet);
         char val[64];
         am_row_value(id, s, st, val, sizeof val);
         int vw = am_text_w(val, sc);
-        am_text(fb, stride, x + w - 52 - vw, ry + 8, val, sc,
+        am_text(fb, stride, x + w - 52 - vw, ry + inset, val, sc,
                 srow ? t->accent : t->data);
         if (ui->pending && srow)
-            am_text(fb, stride, x + w - 44, ry + 8, "*", sc, t->accent);
+            am_text(fb, stride, x + w - 44, ry + inset, "*", sc, t->accent);
         if (d.kind == 0 && srow) {
-            am_text(fb, stride, x + w - 52 - vw - 26, ry + 8, "<", sc,
+            am_text(fb, stride, x + w - 52 - vw - 26, ry + inset, "<", sc,
                     t->quiet);
-            am_text(fb, stride, x + w - 20, ry + 8, ">", sc, t->quiet);
+            am_text(fb, stride, x + w - 20, ry + inset, ">", sc, t->quiet);
         }
         ry += rowh;
     }
@@ -1791,6 +1879,7 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
     case R_PRESET_SLOT: s->preset_slot = (s->preset_slot + dir + 3) % 3; return 1;
     case R_ANTENNA: s->antenna = (s->antenna + dir + 24) % 24; return 1;
     case R_ROUTE: s->route = (s->route + dir + 5) % 5; return 1;
+    case R_LATENCY: s->low_latency = !s->low_latency; return 1;
     case R_GAIN:
         if (s->gain == 0) s->gain = dir > 0 ? 1 : 10;
         else {
@@ -1808,6 +1897,11 @@ static int am_change(int id, am_settings_t *s, int dir, int theme_count)
     case R_AIR_MCS: return 1;
     }
     return 0;
+}
+
+static const char *am_latency_cmd(const am_settings_t *s)
+{
+    return s->low_latency ? "set-latency low" : "set-latency normal";
 }
 
 static int am_is_backend_row(int id)
@@ -1962,6 +2056,9 @@ int am_input(am_ui_t *ui, am_settings_t *s, am_status_t *st, int key,
 
     if (ui->editing) {
         if (key == 28) { /* apply */
+            /* A latency edit needs no channel re-tune. */
+            if (ui->pending && id == R_LATENCY)
+                snprintf(ui->action, sizeof ui->action, "%s", am_latency_cmd(s));
             if (ui->pending && am_is_backend_row(id))
                 ui->backend_dirty = 1;
             if (id == R_MODE && s->mode != ui->trial_prev) {
@@ -2162,7 +2259,7 @@ static am_hit_t am_hit_test(const am_theme_t *t, const am_ui_t *ui,
     const int w = t->panel.w, ph = t->panel.h;
     if (px < x || px >= x + w || py < y || py >= y + ph) return h;
     /* The footer is a back/close target (rows end well above it). */
-    if (py >= y + ph - 64) { h.kind = AM_HIT_BACK; return h; }
+    if (py >= y + ph - (ui->stats ? 80 : 64)) { h.kind = AM_HIT_BACK; return h; }
     if (ui->channel_panel) {
         for (int b = 0; b < 11; b++)
             for (int c = 0; c < 8; c++) {
@@ -2219,8 +2316,9 @@ static am_hit_t am_hit_test(const am_theme_t *t, const am_ui_t *ui,
     int valid = sel >= 0;
     int ssel = valid ? am_clampi(sel, 0, count - 1) : -1;
     int first = (valid && ssel > 7) ? ssel - 7 : 0;
+    const int rowh = am_row_height(t);
     for (int i = first; i < count && i < first + 8; i++) {
-        am_rect_t r = {x + 24, y + 140 + (i - first) * 62 - 6, w - 48, 56};
+        am_rect_t r = {x + 24, y + 140 + (i - first) * rowh - 6, w - 48, rowh - 6};
         if (am_in_rect(px, py, &r)) {
             h.kind = AM_HIT_ROW;
             h.index = i;
@@ -2368,15 +2466,6 @@ int am_maps_find(const char *text, unsigned long *out, int max)
     return count;
 }
 
-/* Monotonic milliseconds; also available to the host test because STATS
- * falls back to the UI's own uptime when the backend writes none. */
-static long am_now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* Optional full-screen video, adapted from SlayMedia/OpenDJI 30a4230.
  * The two producer paths can coexist after a daemon restart. Wait for a
  * sequence change on each before drawing, so stale files cannot win. */
@@ -2439,6 +2528,12 @@ static int am_present_due(int menu, int fresh, int live, long since_push)
 }
 
 #ifndef ODJI_ANALOG_TEST
+static long am_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 #include <pthread.h>
 #include <dlfcn.h>
@@ -2488,6 +2583,30 @@ static int am_read_file(const char *path, char *buf, size_t n)
     fclose(f);
     buf[got] = 0;
     return (int)got;
+}
+
+static void am_refresh_status(void)
+{
+    struct stat info;
+    struct timespec now;
+    char buf[2048];
+    /* The daemon replaces the file atomically. Use the same open file for
+     * payload and timestamp so an old snapshot cannot borrow a new mtime. */
+    FILE *fp = fopen(AM_STATUS, "rb");
+    if (!fp) {
+        am_age_rx(&g_st, -1);
+        return;
+    }
+    size_t n = fread(buf, 1, sizeof buf - 1, fp);
+    int valid = !ferror(fp) && feof(fp) && fstat(fileno(fp), &info) == 0;
+    fclose(fp);
+    buf[n] = 0;
+    am_status_parse(buf, &g_st);
+    if (!valid || clock_gettime(CLOCK_REALTIME, &now))
+        am_age_rx(&g_st, -1);
+    else
+        am_age_rx(&g_st, (now.tv_sec - info.st_mtim.tv_sec) * 1000L +
+                         (now.tv_nsec - info.st_mtim.tv_nsec) / 1000000L);
 }
 
 /* Write-then-rename: a kill mid-write must never leave a truncated file. */
@@ -2667,6 +2786,7 @@ static void am_apply_actions(void)
     am_append_cmd("set-standard %d", g_set.standard);
     am_append_cmd("set-antenna %d", g_set.antenna);
     am_append_cmd("set-route %d", g_set.route);
+    am_append_cmd("%s", am_latency_cmd(&g_set));
     am_append_cmd("set-gain %d", g_set.gain);
 }
 
@@ -2964,10 +3084,7 @@ static void am_paint(int on, int was_on, const uint32_t *video)
     if (video)
         for (int i = 0; i < g_nsurf; i++)
             am_scale_3x((uint32_t *)g_surf[i], video);
-    if (on && g_canvas && g_nsurf > 0) {
-        am_blit();
-        g_frames++;
-    }
+    if (on && g_canvas && g_nsurf > 0) am_blit();
 }
 
 static void *am_worker(void *arg)
@@ -3001,8 +3118,6 @@ static void *am_worker(void *arg)
             char buf[2048];
             if (am_read_file(AM_CONF_FILE, buf, sizeof buf) > 0)
                 am_settings_parse(buf, &g_set);
-            if (am_read_file(AM_STATUS, buf, sizeof buf) > 0)
-                am_status_parse(buf, &g_st);
             am_scan_themes();
             am_load_theme(g_set.theme_idx);
             am_scan_bg();
@@ -3017,10 +3132,8 @@ static void *am_worker(void *arg)
             am_log("on: theme=%s mode=%d sounds=%d bg=%s/%s", g_theme.name,
                    g_set.mode, g_set.sounds, g_set.bg_home, g_set.bg_idle);
         }
-        if (on && ms - g_last_status > 1000) {
-            char sbuf[2048];
-            if (am_read_file(AM_STATUS, sbuf, sizeof sbuf) > 0)
-                am_status_parse(sbuf, &g_st);
+        if (on && (!was_on || ms - g_last_status >= (g_ui.stats ? 100 : 1000))) {
+            am_refresh_status();
             g_last_status = ms;
         }
         if (on && ms - g_last_theme > 2000) {
@@ -3211,7 +3324,6 @@ static int am_start(void)
     /* A stale flag from a crashed panel would mute stock input forever. The
      * worker recreates it on the first open iteration if analog-on is set. */
     unlink(AM_FLAG_OVERLAY);
-    g_start_ms = am_now_ms();
     g_canvas = calloc((size_t)AM_FRAME_W * AM_FRAME_H, sizeof(uint32_t));
     if (!g_canvas) am_log("canvas alloc failed");
     am_theme_defaults(&g_theme);
