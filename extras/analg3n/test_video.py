@@ -50,6 +50,23 @@ with tempfile.TemporaryDirectory() as folder:
                                    stdin=source, capture_output=True, timeout=10, preexec_fn=setup)
         assert error.returncode == 1 and error.stderr
         assert not aliased.exists() and not partial.exists(), 'failed setup left a canvas behind'
+    alias = root / 'alias'
+    alias.symlink_to(root, target_is_directory=True)
+    for name in ('same.000001.avi', 'same.000002.avi', 'same.1000000.avi', 'same.avi'):
+        with raw.open('rb') as source:
+            error = subprocess.run([build / 'video', aliased, '--segment-frames', '1',
+                                    '--frames', '2', '--publish', alias / name],
+                                   stdin=source, capture_output=True, timeout=10)
+        assert error.returncode == 1 and error.stderr, name
+        assert not list(root.glob('same*.avi')), 'canvas collides with the segment series'
+        assert not list(root.glob('.video-*'))
+    # A matching basename in a separate directory is not a collision.
+    other = root / 'other'
+    other.mkdir()
+    with raw.open('rb') as source:
+        run(build / 'video', root / 'short.avi', '--segment-frames', '1', '--frames', '2',
+            '--publish', other / 'short.000002.avi', stdin=source)
+    assert validate(root / 'short.000002.avi') == 1
     canvas = root / 'live.shm'
     for mode in range(4):
         output = root / f'{mode}.avi'
@@ -58,6 +75,17 @@ with tempfile.TemporaryDirectory() as folder:
                 *(['--publish', canvas] if mode == 0 else ['--4:3']), stdin=f)
         assert validate(output) >= 10
     assert canvas.stat().st_size == 64 + 640 * 360 * 4
+    # Compare complete MJPEG chunks across boundaries to the uninterrupted decode.
+    with raw.open('rb') as f:
+        run(build / 'video', root / 'split.avi', '--segment-frames', '3', '--frames', '8',
+            '--publish', root / 'split.shm', stdin=f)
+    parts = sorted(root.glob('split*.avi'))
+    assert len(parts) == 3
+    assert [validate(part) for part in parts] == [3, 3, 2]
+    chunks = b''.join(part.read_bytes()[240:-(8 + n * 16)] for part, n in zip(parts, (3, 3, 2)))
+    original = (root / '0.avi').read_bytes()
+    assert chunks == original[240:240+len(chunks)]
+    assert (root / 'split.shm').stat().st_size == canvas.stat().st_size
     result = root / 'capture.avi'
     run(build / 'video', result, '--canvas', canvas, '--fps', '30', '--frames', '3')
     validate(result, 3)

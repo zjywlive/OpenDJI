@@ -1,6 +1,7 @@
 """Offline AVI publication, error handling and graceful interruption."""
 from pathlib import Path
 import resource
+import shutil
 import signal
 import struct
 import subprocess
@@ -19,6 +20,17 @@ def check_index(path, expected=None):
     index = 236 + struct.unpack_from('<I', data, 232)[0]
     assert data[index:index+8] == b'idx1' + struct.pack('<I', 16 * frames)
     assert len(data) == index + 8 + 16 * frames
+    assert struct.unpack_from('<I', data, 140)[0] == frames
+    cursor = 240
+    for i in range(frames):
+        tag, flags, offset, size = struct.unpack_from('<4sIII', data, index + 8 + i * 16)
+        assert tag == b'00dc' and flags == 16 and cursor == 236 + offset
+        assert data[cursor:cursor+8] == tag + struct.pack('<I', size)
+        cursor += 8 + size + (size & 1)
+    assert cursor == index
+    if shutil.which('ffmpeg'):
+        subprocess.run(['ffmpeg', '-v', 'error', '-xerror', '-i', path, '-f', 'null', '-'],
+                       check=True, timeout=10)
     return data
 
 
@@ -59,6 +71,13 @@ def limit_file():
     resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
 
 
+def wait_for(proc, condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert proc.poll() is None and time.monotonic() < deadline
+        time.sleep(0.005)
+
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     canvas = root / 'live.shm'
@@ -88,4 +107,55 @@ with tempfile.TemporaryDirectory() as folder:
     interrupt(live, conflict=True)
     output.unlink()
     interrupt(live)
+    output.unlink()
+    for bad in ('0', '-1', '1x', '36001', '9' * 30):
+        assert subprocess.run([*command, '--segment-frames', bad], capture_output=True,
+                              timeout=5).returncode == 2
+    reject([video, output, '--segment-frames', '1'], input=b'')
+    first, second = [root / f'retry.{n:06}.avi' for n in (1, 2)]
+    segmented = [*live, '--segment-frames', '2']
+    start = time.monotonic()
+    subprocess.run([*segmented, '--frames', '4'], check=True, timeout=5)
+    assert time.monotonic() - start >= 0.35, 'cadence reset on rollover'
+    assert set(root.iterdir()) == {canvas, first, second}
+    assert check_index(first, 2) == check_index(second, 2)
+    first.unlink()
+    second.write_bytes(b'keep')
+    assert subprocess.run([*segmented, '--frames', '5'], capture_output=True, timeout=5).returncode == 1
+    assert set(root.iterdir()) == {canvas, first, second} and second.read_bytes() == b'keep'
+    check_index(first, 2)
+    first.unlink()
+    second.unlink()
+
+    # Stop partway through segment two, after its first complete frame.
+    with subprocess.Popen([*live, '--segment-frames', '4']) as proc:
+        try:
+            wait_for(proc, lambda: first.exists() and any(
+                f.stat().st_size > 240 for f in root.glob('.video-*')))
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert set(root.iterdir()) == {canvas, first, second}
+    check_index(first, 4)
+    assert struct.unpack_from('<I', check_index(second), 48)[0] < 4
+    first.unlink()
+    second.unlink()
+
+    # A busier second frame exceeds a per-file limit that fits the first exactly.
+    file_limit = len(data)
+    with subprocess.Popen([video, output, '--canvas', canvas, '--fps', '2',
+                           '--segment-frames', '1', '--frames', '2'],
+                          preexec_fn=limit_file, stderr=subprocess.PIPE) as proc:
+        try:
+            wait_for(proc, first.exists)
+            canvas.write_bytes(header + bytes(range(256)) * (len(pixels) // 256))
+            assert proc.wait(timeout=5) == 1 and b'AVI' in proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert set(root.iterdir()) == {canvas, first}
+    check_index(first, 1)
+    print('DVR: segmented cadence, interruption, conflict and file limit passed')
     print('DVR: invalid inputs, write failures, retry, atomic publication and SIGINT passed')

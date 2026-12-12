@@ -3,6 +3,7 @@
  * Read signed phase bytes from stdin or a producer's local canvas. */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,33 +22,58 @@ static void finish(int sig) { (void)sig; stopped = 1; }
 
 static FILE *avi;
 static char *pending;
-static uint32_t frames, bytes, rate;
+static uint32_t frames, bytes, rate, segment_frames, limit;
+static uint64_t total;
+static const char *movie;
+static char *numbered;
 static dvr_idx_entry_t index_entries[DVR_MAX_FRAMES];
 static unsigned char jpeg[DVR_JPEG_CAP];
 static void fail(const char *msg) { perror(msg); exit(1); }
 
 static void cleanup(void)
 {
+    if (!pending) return;
     if (unlink(pending)) perror(pending);
     free(pending);
+    pending = NULL;
 }
 
-static void begin_avi(const char *path)
+static char *segment_path(unsigned long long n)
 {
+    const size_t suffix = sizeof ".18446744073709551615.avi";
+    size_t len = strlen(movie);
+    if (len >= 4 && !strcmp(movie + len - 4, ".avi")) len -= 4;
+    char *path = malloc(len + suffix);
+    if (!path) return NULL;
+    memcpy(path, movie, len);
+    snprintf(path + len, suffix, ".%06llu.avi", n);
+    return path;
+}
+
+static void begin_avi(void)
+{
+    static unsigned long long segment;
+    const char *path = movie;
+    if (segment_frames) {
+        free(numbered);
+        numbered = segment_path(++segment);
+        if (!numbered) fail("segment path");
+        path = numbered;
+        struct stat st;
+        if (!lstat(path, &st)) { errno = EEXIST; fail(path); }
+        if (errno != ENOENT) fail(path);
+    }
+    frames = bytes = 0;
     const char *slash = strrchr(path, '/');
     size_t dir = slash ? (size_t)(slash - path + 1) : 0;
     const char name[] = ".video-XXXXXX";
-    pending = malloc(dir + sizeof name);
-    if (!pending) fail("AVI path");
-    memcpy(pending, path, dir);
-    memcpy(pending + dir, name, sizeof name);
-    int fd = mkstemp(pending);
+    char *tmp = malloc(dir + sizeof name);
+    if (!tmp) fail("AVI path");
+    memcpy(tmp, path, dir);
+    memcpy(tmp + dir, name, sizeof name);
+    int fd = mkstemp(tmp);
     if (fd < 0) fail(path);
-    if (atexit(cleanup)) {
-        cleanup();
-        fprintf(stderr, "cannot register AVI cleanup\n");
-        exit(1);
-    }
+    pending = tmp;
     avi = fdopen(fd, "wb");
     if (!avi) fail(path);
 }
@@ -66,23 +92,7 @@ static void header(uint32_t idx_bytes)
     if (fseek(avi, 0, SEEK_END)) fail("AVI seek");
 }
 
-static void record(const uint32_t *px)
-{
-    uint32_t n = dvr_encode_jpeg_argb(px, DVR_W, DVR_H, jpeg, sizeof jpeg);
-    if (!n || n > sizeof jpeg) { fprintf(stderr, "frame exceeds JPEG buffer\n"); exit(1); }
-    uint32_t padded = n + (n & 1u);
-    unsigned char chunk[8] = {'0','0','d','c'};
-    dvr_le32(chunk + 4, n);
-    put(chunk, 8);
-    put(jpeg, n);
-    if (n & 1u) put("", 1);
-    index_entries[frames++] = (dvr_idx_entry_t){bytes + 4, n};
-    bytes += 8 + padded;
-    if (frames % rate == 0) header(0);
-    if (frames == DVR_MAX_FRAMES || bytes > UINT32_MAX - 1024u * 1024u) stopped = 1;
-}
-
-static void finalize(const char *path)
+static void finalize(void)
 {
     unsigned char idx[8] = {'i','d','x','1'};
     dvr_le32(idx + 4, 16u * frames);
@@ -96,8 +106,36 @@ static void finalize(const char *path)
     header(8 + 16 * frames);
     if (fclose(avi)) fail("AVI close");
     /* An existing name, including a concurrent arrival, wins atomically. */
+    const char *path = numbered ? numbered : movie;
     if (link(pending, path)) fail(path);
+    avi = NULL;
+    cleanup();
     fprintf(stderr, "%u frames, %u fps\n", frames, rate);
+}
+
+static void record(const uint32_t *px)
+{
+    if (!avi) {
+        begin_avi();
+        header(0);
+    }
+    uint32_t n = dvr_encode_jpeg_argb(px, DVR_W, DVR_H, jpeg, sizeof jpeg);
+    if (!n || n > sizeof jpeg) { fprintf(stderr, "frame exceeds JPEG buffer\n"); exit(1); }
+    uint32_t padded = n + (n & 1u);
+    unsigned char chunk[8] = {'0','0','d','c'};
+    dvr_le32(chunk + 4, n);
+    put(chunk, 8);
+    put(jpeg, n);
+    if (n & 1u) put("", 1);
+    index_entries[frames++] = (dvr_idx_entry_t){bytes + 4, n};
+    bytes += 8 + padded;
+    total++;
+    if (limit && total == limit) stopped = 1;
+    /* Leave room for one maximum JPEG chunk, the header and the full index. */
+    if (frames == segment_frames || frames == DVR_MAX_FRAMES || bytes > UINT32_MAX - 1024u * 1024u) {
+        if (segment_frames) finalize();
+        else stopped = 1;
+    } else if (frames % rate == 0) header(0);
 }
 
 /* Read an atomic-rename or seqlock canvas. Repeat the last complete frame
@@ -117,34 +155,60 @@ static int read_frame(const char *path, odji_canvas_shm_t *dst)
     return ok;
 }
 
-static void capture(const char *path, int limit, odji_canvas_shm_t *snap)
+static void capture(const char *path, odji_canvas_shm_t *snap)
 {
     static uint32_t last[ODJI_CANVAS_PIXELS];
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    while (!stopped && (!limit || frames < (uint32_t)limit)) {
-        if (!frames || read_frame(path, snap)) memcpy(last, snap->pixels, sizeof last);
+    while (!stopped) {
+        if (!total || read_frame(path, snap)) memcpy(last, snap->pixels, sizeof last);
         record(last);
         clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t ns = (int64_t)frames * 1000000000 / rate -
-            ((now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec);
+        int64_t seconds = (int64_t)(total / rate) - (now.tv_sec - start.tv_sec);
+        int64_t ns = seconds * 1000000000LL + (int64_t)(total % rate) * 1000000000 / rate
+                     + start.tv_nsec - now.tv_nsec;
         if (ns > 0) nanosleep(&(struct timespec){ns / 1000000000, ns % 1000000000}, NULL);
     }
 }
 
+/* Probe the requested segment number, including future segments. Compare
+ * inodes so directory aliases and case-folding are handled by the filesystem. */
+static int canvas_conflict(int fd, const char *dst)
+{
+    struct stat canvas, st;
+    if (fstat(fd, &canvas)) return -1;
+    if (!lstat(movie, &st)) {
+        if (!numbered || (st.st_dev == canvas.st_dev && st.st_ino == canvas.st_ino)) return 1;
+    } else if (errno != ENOENT) return -1;
+    if (!numbered) return 0;
+    const char *end = strrchr(dst, '.');
+    if (!end) return 0;
+    const char *p = end;
+    while (p > dst && p[-1] >= '0' && p[-1] <= '9') --p;
+    if (p == dst || p[-1] != '.' || end - p < 6 || end - p > 20) return 0;
+    errno = 0;
+    unsigned long long n = strtoull(p, NULL, 10);
+    if (!n || errno == ERANGE) return 0;
+    char *candidate = segment_path(n);
+    if (!candidate) return -1;
+    int found = lstat(candidate, &st);
+    int saved = errno;
+    free(candidate);
+    if (!found) return st.st_dev == canvas.st_dev && st.st_ino == canvas.st_ino;
+    errno = saved;
+    return saved == ENOENT ? 0 : -1;
+}
+
 /* Only expose a canvas after a decodable field arrives. Opening the name
  * exclusively also lets the filesystem resolve aliases of the AVI path. */
-static odji_canvas_shm_t *start_canvas(const char *dst, const char *movie)
+static odji_canvas_shm_t *start_canvas(const char *dst)
 {
     int fd = open(dst, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) fail(dst);
-    struct stat st;
     odji_canvas_shm_t *out = MAP_FAILED;
-    if (lstat(movie, &st) == 0) {
-        /* The canvas itself may now occupy the requested movie name,
-         * or another recorder may have claimed it while we decoded. */
-        errno = EEXIST;
-    } else if (errno == ENOENT && ftruncate(fd, sizeof *out) == 0) {
+    int conflict = canvas_conflict(fd, dst);
+    if (conflict > 0) errno = EEXIST;
+    if (!conflict && ftruncate(fd, sizeof *out) == 0) {
         out = mmap(NULL, sizeof *out, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     }
     if (out == MAP_FAILED) {
@@ -161,7 +225,7 @@ static odji_canvas_shm_t *start_canvas(const char *dst, const char *movie)
     return out;
 }
 
-static void decode(cvbs_cfg_t *cfg, const char *dst, const char *movie, int wide)
+static void decode(cvbs_cfg_t *cfg, const char *dst, int wide)
 {
     odji_canvas_shm_t *out = NULL;
     static uint8_t ring[1 << 20];
@@ -193,8 +257,8 @@ static void decode(cvbs_cfg_t *cfg, const char *dst, const char *movie, int wide
                         pixels[y * DVR_W + x] = (x < left || x >= left+w) ? 0xff000000 :
                             native[(y * rows / DVR_H) * CVBS_W + (x-left) * CVBS_W / w];
             }
-            if (!frames) rate = cvbs_stats(d)->std == CVBS_PAL ? 50 : 60;
-            if (dst && !out) out = start_canvas(dst, movie);
+            if (!total) rate = cvbs_stats(d)->std == CVBS_PAL ? 50 : 60;
+            if (dst && !out) out = start_canvas(dst);
             if (out) odji_canvas_shm_publish(out, 1, 0, 0, 0, o.locked ? 100 : 0, pixels);
             record(pixels);
         }
@@ -206,7 +270,7 @@ static void decode(cvbs_cfg_t *cfg, const char *dst, const char *movie, int wide
 int main(int argc, char **argv)
 {
     const char *src = NULL, *dst = NULL;
-    int limit = 0, wide = 1;
+    int wide = 1;
     cvbs_cfg_t cfg = {.fs = 15360000, .ntsc_vsign = 1};
     rate = 30;
     for (int i = 2; i < argc; i++) {
@@ -220,15 +284,25 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--deint")) cfg.deint = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--saturation")) cfg.sat_pct = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps")) rate = (uint32_t)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--frames")) limit = atoi(argv[++i]);
-        else goto usage;
+        else if (!strcmp(argv[i], "--frames") || !strcmp(argv[i], "--segment-frames")) {
+            int segment = !strcmp(argv[i], "--segment-frames");
+            const char *arg = argv[++i];
+            char *end;
+            errno = 0;
+            long n = strtol(arg, &end, 10);
+            if (errno || end == arg || *end || n < 0 || n > INT_MAX) goto usage;
+            if (segment) {
+                if (!n || n > DVR_MAX_FRAMES) goto usage;
+                segment_frames = (uint32_t)n;
+            } else limit = (uint32_t)n;
+        } else goto usage;
     }
-    if ((!src && limit) || argc < 2 || argv[1][0] == '-' || (src && dst) || rate < 1 || rate > 120 ||
-        limit < 0 || cfg.deint < 0 || cfg.deint > 3 || cfg.sat_pct < 0 || cfg.sat_pct > 200 ||
+    if ((!src && limit && !segment_frames) || argc < 2 || argv[1][0] == '-' || (src && dst) || rate < 1 || rate > 120 ||
+        cfg.deint < 0 || cfg.deint > 3 || cfg.sat_pct < 0 || cfg.sat_pct > 200 ||
         (cfg.fs != 15360000 && cfg.fs != 10240000 && cfg.fs != 7680000)) goto usage;
     if (src && access(src, R_OK)) fail(src);
     struct stat st;
-    if (!lstat(argv[1], &st) || (dst && (!strcmp(dst, argv[1]) || !lstat(dst, &st)))) {
+    if ((!segment_frames && !lstat(argv[1], &st)) || (dst && (!strcmp(dst, argv[1]) || !lstat(dst, &st)))) {
         fprintf(stderr, "output already exists or paths coincide\n");
         return 1;
     }
@@ -242,18 +316,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "missing or incomplete canvas\n");
         return 1;
     }
-    begin_avi(argv[1]);
+    if (atexit(cleanup)) {
+        fprintf(stderr, "cannot register AVI cleanup\n");
+        exit(1);
+    }
+    movie = argv[1];
+    begin_avi();
     header(0);
-    if (src) capture(src, limit, &snap);
-    else decode(&cfg, dst, argv[1], wide);
-    if (!frames) {
+    if (src) capture(src, &snap);
+    else decode(&cfg, dst, wide);
+    if (!total) {
         fprintf(stderr, "no complete video frames\n");
         return 1;
     }
-    finalize(argv[1]);
+    if (avi) finalize();
+    free(numbered);
     return 0;
 usage:
-    fprintf(stderr, "video NEW.avi [--canvas OSDR [--fps N] [--frames N] | --publish NEW.shm]\n"
+    fprintf(stderr, "video NEW.avi [--canvas OSDR [--fps N] | --publish NEW.shm]\n"
+                    "  [--segment-frames 1..36000] [--frames N (canvas or segmented)]\n"
                     "  [--rate 15360000|10240000|7680000] [--deint 0..3] [--mono] [--4:3]\n"
                     "  [--no-tnr] [--saturation 1..200] < signed-phase.s8\n");
     return 2;
