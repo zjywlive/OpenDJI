@@ -12,6 +12,7 @@
  *   ODJI_DUMP_IQ16=<path>  write the FM-modulated int16 I/Q (replay / external TX)
  *   ODJI_DUMP_CVBS=<path>  write the composite baseband, int16 (drive any analog TX)
  *   ODJI_DUMP_PHASE=<path> write the FM-S8 phase bytes (AP8 route replay)
+ *   ODJI_DUMP_PAL_PHASE=<path> write PAL FM-S8 phase bytes for offline replay
  */
 
 #include <math.h>
@@ -1008,6 +1009,15 @@ int main(int argc, char **argv)
         int16_t *iq = synthesize_pal_fm_iq(ref_pal, 15360000u, 4, 25.0f, 120000.0f,
                                            4000000.0f, 1, &nsamp);
         if (g_cvbs_dump) { fclose(g_cvbs_dump); g_cvbs_dump = NULL; }
+        const char *phase_path = getenv("ODJI_DUMP_PAL_PHASE");
+        if (phase_path) {
+            int8_t *ph = iq_to_fm_s8(iq, nsamp);
+            FILE *df = ph ? fopen(phase_path, "wbx") : NULL;
+            int ok = df && fwrite(ph, 1, nsamp, df) == nsamp;
+            if (df && fclose(df)) ok = 0;
+            free(ph);
+            if (!ok) { fprintf(stderr, "FAIL writing PAL phase fixture\n"); failures++; }
+        }
         const char *dump_pal_iq = getenv("ODJI_DUMP_PAL_IQ16");
         if (dump_pal_iq) {
             FILE *df = fopen(dump_pal_iq, "wb");

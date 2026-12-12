@@ -189,6 +189,9 @@ typedef struct {
      * framebuffer is complete only until decoding resumes. Do not re-enter. */
     void (*on_synced_field)(void *);
     void *field_context;
+    /* One-based V-sync position of the first AUTO stream format change.
+     * A seekable reader can revisit this field with the correct geometry. */
+    uint64_t first_format_change;
 } fm_cvbs_demod_t;
 
 /* Initialize demodulator state for a given sample rate (e.g. 15360000 or 7680000). */
@@ -232,6 +235,9 @@ void fm_cvbs_set_gap(fm_cvbs_demod_t *d, uint32_t missing_samples);
  * only. It is excluded from push results, completed/synced counts and callbacks.
  * Snapshot callers using fm_cvbs_reset_line keep their staged line placement. */
 int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq);
+/* Interleaved lanes as in process_i16_strided, using the streaming continuity gate. */
+int fm_cvbs_push_i16_strided(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count,
+                             uint32_t stride_i16, int32_t dc_i, int32_t dc_q, uint32_t seq);
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count, uint32_t seq);
 

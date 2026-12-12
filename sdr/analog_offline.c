@@ -27,7 +27,7 @@
 enum { BLOCK_SAMPLES = 65536, MRC_PAIRS = 1048576 };
 
 static int replay(FILE *f, odji_route_t route, int word, int mrc,
-                  fm_cvbs_demod_t *d, uint64_t *fields)
+                  fm_cvbs_demod_t *d, uint64_t *fields, uint64_t pal_boundary)
 {
     const size_t width = route == ODJI_ROUTE_AP_S8 ? 1 :
                          route == ODJI_ROUTE_HOST_I8 ? 2 : 8;
@@ -38,12 +38,28 @@ static int replay(FILE *f, odji_route_t route, int word, int mrc,
         fprintf(stderr, "expected a nonempty file of complete %zu-byte samples\n", width);
         return 1;
     }
+    uint64_t remaining = st.st_size;
+    if (pal_boundary) {
+        /* AUTO initially assumes NTSC. Revisit only the PAL field ending
+         * at the first change, even if a long unsynchronized tail follows.
+         * V-sync detection lags its leading edge by at least vsync_s. */
+        uint64_t span = d->sample_rate_hz / 50u + d->vsync_s;
+        uint64_t start = pal_boundary > span ? pal_boundary - span : 0;
+        if (start < (uint64_t)d->vsync_s) start = 0;
+        if (pal_boundary > remaining / width || fseeko(f, (off_t)(start * width), SEEK_SET)) {
+            fprintf(stderr, "cannot revisit first PAL field\n");
+            return 1;
+        }
+        remaining -= start * width;
+        uint64_t window = (pal_boundary - start + (uint64_t)d->nom_line_samples) * width;
+        if (remaining > window) remaining = window;
+    }
     int16_t *buf = malloc(capacity);
     if (!buf) {
         perror("allocate replay buffer");
         return 1;
     }
-    uint64_t remaining = st.st_size;
+    uint32_t seq = 0;
     while (remaining) {
         size_t bytes = remaining < capacity ? (size_t)remaining : capacity;
         if (fread(buf, 1, bytes, f) != bytes) {
@@ -53,19 +69,20 @@ static int replay(FILE *f, odji_route_t route, int word, int mrc,
         }
         remaining -= bytes;
         uint32_t n = (uint32_t)(bytes / width);
+        seq++;
         if (route == ODJI_ROUTE_HOST_I8)
-            *fields += fm_cvbs_process_i8(d, (const int8_t *)buf, n);
+            *fields += fm_cvbs_push_i8(d, (const int8_t *)buf, n, seq);
         else if (route == ODJI_ROUTE_AP_S8)
-            *fields += fm_cvbs_process_phase_i8(d, (const int8_t *)buf, n);
+            *fields += fm_cvbs_push_phase_i8(d, (const int8_t *)buf, n, seq);
         else if (mrc) {
             odji_mrc_i16(buf, n, buf);
-            *fields += fm_cvbs_process_i16(d, buf, n);
+            *fields += fm_cvbs_push_i16(d, buf, n, seq);
         } else {
-            *fields += fm_cvbs_process_i16_strided(d, buf + 2 * word, n, 4, 0, 0);
+            *fields += fm_cvbs_push_i16_strided(d, buf + 2 * word, n, 4, 0, 0, seq);
         }
     }
     free(buf);
-    if (fgetc(f) != EOF || ferror(f)) {
+    if ((!pal_boundary && fgetc(f) != EOF) || ferror(f)) {
         fprintf(stderr, "input grew or read failed\n");
         return 1;
     }
@@ -83,6 +100,14 @@ static struct {
 static void save_field(void *context)
 {
     const fm_cvbs_demod_t *d = context;
+    /* The initial envelope can look like V-sync when a capture begins
+     * in active video. Require a plausible pulse interval before trusting
+     * that first pair. Allow whole-line and interlaced half-line timing. */
+    if (d->vsync_count == 2 && d->last_vsync_pos - d->vsync_gap_samples < d->nom_line_samples) {
+        float lines = d->vsync_gap_samples / d->nom_line_samples;
+        int nominal = d->detected_std == CVBS_STD_PAL ? 312 : 262;
+        if (lines < nominal - 0.5f || lines > nominal + 1.0f) return;
+    }
     last.height = d->out_h;
     last.color = d->color_locked;
     last.count++;
@@ -171,12 +196,21 @@ int main(int argc, char **argv)
     FILE *f = fopen(argv[2], "rb");
     if (!f) { perror(argv[2]); return 1; }
     static fm_cvbs_demod_t d;
+    uint64_t fields = 0;
     fm_cvbs_init(&d, rate, 1);
-    d.vsync_armed = 1;  /* a capture may start halfway through a field */
     d.on_synced_field = save_field;
     d.field_context = &d;
-    uint64_t fields = 0;
-    int failed = replay(f, route, word, mrc, &d, &fields);
+    int failed = replay(f, route, word, mrc, &d, &fields, 0);
+    if (!failed && !last.count && d.first_format_change) {
+        uint64_t boundary = d.first_format_change;
+        fm_cvbs_init(&d, rate, 1);
+        fm_cvbs_set_std(&d, CVBS_STD_PAL);
+        fm_cvbs_set_std(&d, CVBS_STD_AUTO);
+        d.on_synced_field = save_field;
+        d.field_context = &d;
+        fields = 0;
+        failed = replay(f, route, word, mrc, &d, &fields, boundary);
+    }
     if (fclose(f) || failed) return 1;
 
     if (!last.count) {

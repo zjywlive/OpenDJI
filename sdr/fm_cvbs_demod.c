@@ -910,7 +910,10 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
                     /* In a stream the field just measured was drawn with the
                      * old geometry. Use this pulse to start the first field
                      * with the new geometry, including its row correction. */
-                    if (d->seq_valid && d->force_std == CVBS_STD_AUTO) acquiring = 1;
+                    if (d->seq_valid && d->force_std == CVBS_STD_AUTO) {
+                        acquiring = 1;
+                        if (!d->first_format_change) d->first_format_change = d->sample_pos;
+                    }
                 }
             }
             if (!acquiring && d->cur_line > 100) {
@@ -1061,8 +1064,14 @@ static void fm_cvbs_push_gap(fm_cvbs_demod_t *d, uint32_t seq)
 
 int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq)
 {
+    return fm_cvbs_push_i16_strided(d, iq, count, 2u, 0, 0, seq);
+}
+
+int fm_cvbs_push_i16_strided(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count,
+                             uint32_t stride_i16, int32_t dc_i, int32_t dc_q, uint32_t seq)
+{
     fm_cvbs_push_gap(d, seq);
-    return fm_cvbs_process_i16(d, iq, count);
+    return fm_cvbs_process_i16_strided(d, iq, count, stride_i16, dc_i, dc_q);
 }
 
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq)

@@ -13,7 +13,7 @@ def limit_output():
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
 
 
-def main(binary, iq_path, phase_path, pal_path=None):
+def main(binary, iq_path, phase_path, pal_path=None, pal_phase=None):
     with tempfile.TemporaryDirectory(prefix="odji-offline-") as tmp:
         root = Path(tmp)
         out = root / "frame.ppm"
@@ -44,8 +44,63 @@ def main(binary, iq_path, phase_path, pal_path=None):
         frame, stats = run("host16", iq_path)
         assert stats["fields"] == "2" and stats["vsync"] == "3"
         if pal_path:
-            _, pal = run("host16", pal_path, height=288)
-            assert pal["synced"] == "3"
+            pal_iq = pal_path.read_bytes()
+            short = root / "short-pal.iq"
+            # End just after the second vertical pulse. On the first pass
+            # AUTO can only discover PAL, having drawn 240 NTSC rows.
+            one_pal = pal_iq[:(307200 + 1024) * 8]
+            short.write_bytes(one_pal)
+            high = 1 if sys.byteorder == "little" else 0
+            slim = root / "short-pal.iq8"
+            data = bytearray(len(one_pal) // 4)
+            data[::2], data[1::2] = one_pal[high::8], one_pal[high+2::8]
+            slim.write_bytes(data)
+            cases = [("host16", short, []), ("host16raw", short, ["mrc"]), ("host8", slim, [])]
+            if pal_phase:
+                phase_short = root / "short-pal.s8"
+                phase_short.write_bytes(pal_phase.read_bytes()[:len(one_pal) // 8])
+                cases.append(("ap8", phase_short, []))
+            for route, src, args in cases:
+                image, single = run(route, src, "15360000", *args, height=288)
+                assert single["synced"] == "1" and single["vsync"] == "2"
+                if route == "host16":
+                    first_pal = image
+                # The synthetic checkerboard in the last 48 rows must be
+                # visible. Merely reporting a 288-line PPM is insufficient.
+                row = image.split(b"\n", 3)[3][254*640*3:255*640*3]
+                patch = row[480*3:608*3:3]
+                assert max(patch) - min(patch) > 120, (route, "missing PAL patch")
+            short.write_bytes(pal_iq[:307200 * 8])
+            run("host16", short, code=1)
+            # The envelope can produce an apparent sync edge at sample zero
+            # when we start in active video. It must not make a partial field
+            # look like NTSC or hide the following complete PAL field.
+            for start in (50000, 300000):
+                short.write_bytes(one_pal[8*start:])
+                run("host16", short, code=1)
+                short.write_bytes(pal_iq[8*start:8*(614400+1024)])
+                recovered, _ = run("host16", short, height=288)
+                assert len(set(recovered[-48*640*3:])) > 32
+            # The last usable field is independent of an unsynchronized
+            # trailer and survives a second change of standard.
+            for tail in (bytes(8*613377), bytes(8*1500000)):
+                short.write_bytes(one_pal + tail)
+                assert run("host16", short, height=288)[0] == first_pal
+            short.write_bytes(pal_iq[:307200*8] + iq[:257280*8])
+            assert run("host16", short, height=288)[1]["synced"] == "1"
+            pal_frame, pal = run("host16", pal_path, height=288)
+            assert pal["synced"] == "2" and pal["vsync"] == "4"
+            # A final transition field is still laid out for the previous
+            # standard. Keep the last good image until the next full field.
+            switch = root / "switch.iq"
+            switch.write_bytes(iq[:2*256256*8] + one_pal)
+            assert run("host16", switch)[0] == frame
+            switch.write_bytes(iq[:2*256256*8] + pal_iq[:(2*307200+1024)*8])
+            assert run("host16", switch, height=288)[1]["synced"] == "3"
+            switch.write_bytes(pal_iq[:3*307200*8] + iq[:(256256+1024)*8])
+            assert run("host16", switch, height=288)[0] == pal_frame
+            switch.write_bytes(pal_iq[:3*307200*8] + iq[:(2*256256+1024)*8])
+            assert run("host16", switch)[1]["synced"] == "3"
         # Move the active lane to word 1. Byte slices preserve native endian.
         shifted = root / "shifted.iq"
         shifted.write_bytes(bytes(4) + iq[:-4])
