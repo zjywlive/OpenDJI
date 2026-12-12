@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -35,8 +36,10 @@ class AuditTest(unittest.TestCase):
         self.one = self.root / 'test [1].movie.000001.avi'
         self.two = self.root / 'test [1].movie.000002.avi'
 
-    def cli(self, code, base=None, expected=None):
+    def cli(self, code, base=None, expected=None, decode=False):
         extra = [] if expected is None else ['--expected-segments', str(expected)]
+        if decode:
+            extra.append('--decode')
         proc = subprocess.run([sys.executable, '-B', avi_audit.__file__, base or self.base, *extra],
                               capture_output=True, timeout=5)
         self.assertEqual(proc.returncode, code, proc)
@@ -136,6 +139,68 @@ class AuditTest(unittest.TestCase):
         (self.root / 'alias').symlink_to(self.root)
         self.cli(2, self.root / 'alias' / self.base.name)
         self.cli(2, self.root / 'missing' / self.base.name)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg is optional')
+    def test_decode_internal_corruption_and_continue(self):
+        self.one.write_bytes(self.first)
+        self.two.write_bytes(self.second)
+        report = self.cli(0, decode=True)
+        self.assertEqual([s['decoded_frames'] for s in report['segments']], [2, 1])
+        data = bytearray(self.first)
+        # Leave the second frame's markers, padding, size and index intact.
+        start = 236 + struct.unpack_from('<I', data, len(data) - 8)[0]
+        size = struct.unpack_from('<I', data, start + 4)[0]
+        data[start + 10:start + 6 + size] = bytes(size - 4)
+        self.one.write_bytes(data)
+        self.assertEqual(self.cli(0)['valid_frames'], 3)
+        checked = self.cli(1, decode=True)
+        bad, good = checked['segments']
+        self.assertTrue(bad['structure_ok'])
+        self.assertEqual(bad['error'], 'decode_failed')
+        self.assertEqual(good['decoded_frames'], 1)
+        self.assertEqual(checked['valid_frames'], 1)
+        self.assertEqual(self.one.read_bytes(), data)
+
+    def test_decoder_unavailable_and_default_mode(self):
+        self.one.write_bytes(self.first)
+        with patch.dict(os.environ, PATH=str(self.root)):
+            self.assertEqual(self.cli(2, decode=True)['error'], 'ffmpeg_unavailable')
+            self.assertNotIn('structure_ok', self.cli(0)['segments'][0])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg is optional')
+    def test_decode_does_not_write_inherited_report(self):
+        self.one.write_bytes(self.first)
+        log = self.root / 'ffmpeg.log'
+        with patch.dict(os.environ, FFREPORT=f'file={log}'):
+            self.assertEqual(self.cli(0, decode=True)['valid_frames'], 2)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.one.read_bytes(), self.first)
+
+    def test_file_changed_during_decode(self):
+        self.one.write_bytes(self.first)
+        def replace_frames(*args, **kw):
+            self.one.write_bytes(self.second)
+            return subprocess.CompletedProcess([], 0, b'frame=2\nprogress=end\n')
+        with patch('shutil.which', return_value='ffmpeg'), patch('subprocess.run', side_effect=replace_frames):
+            result = avi_audit.audit(self.base, decode=True)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['segments'][0]['error'], 'segment_changed')
+
+    def test_decode_must_match_index(self):
+        self.one.write_bytes(self.first)
+        self.two.write_bytes(self.second[:120])
+        runs = (subprocess.CompletedProcess([], 0, b'frame=1\nprogress=end\n'),
+                subprocess.CompletedProcess([], 0, b'frame=2\nprogress=continue\n'),
+                subprocess.TimeoutExpired('ffmpeg', 60))
+        with patch('shutil.which', return_value='ffmpeg'), patch('subprocess.run', side_effect=runs) as run:
+            for error in ('decode_frame_count', 'decode_incomplete', 'decode_timeout'):
+                result = avi_audit.audit(self.base, decode=True)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['segments'][0]['error'], error)
+                self.assertEqual(result['segments'][1]['error'], 'truncated')
+                self.assertFalse(result['segments'][1]['structure_ok'])
+                self.assertEqual(result['valid_frames'], 0)
+            self.assertEqual(run.call_count, 3, 'skip malformed structures')
 
 
 if __name__ == '__main__':

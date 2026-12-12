@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Read-only structural audit of numbered AVI segments from video.c."""
+"""Check numbered AVI segments from video.c, optionally decoding every frame."""
 import argparse
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
+import subprocess
 
 
 JPEG_CAP = 256 * 1024
@@ -56,7 +58,38 @@ def check_header(fd, size):
     return frames, fps, index
 
 
-def check_segment(directory, name, result):
+def decode_segment(ffmpeg, fd, frames):
+    # Structural reads use pread, so the same descriptor is still at byte 0.
+    # Never re-open a segment by name or allow the demuxer to open other inputs.
+    cmd = [ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-err_detect', 'explode',
+           '-max_pixels', str(640 * 360), '-protocol_whitelist', 'pipe',
+           '-threads', '1', '-c:v', 'mjpeg', '-f', 'avi', '-i', 'pipe:0',
+           '-map', '0:v:0', '-fps_mode', 'passthrough', '-progress', 'pipe:1',
+           '-nostats', '-f', 'null', '-']
+    # FFREPORT can write a log to an arbitrary inherited filename, even
+    # if all media output is discarded.
+    env = os.environ.copy()
+    env.pop('FFREPORT', None)
+    try:
+        proc = subprocess.run(cmd, stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                              timeout=max(30, frames // 20))
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError('decode_timeout') from exc
+    except OSError as exc:
+        raise ValueError('ffmpeg_launch_failed') from exc
+    if proc.returncode:
+        raise ValueError('decode_failed')
+    # FFmpeg may exit successfully even when a damaged packet was skipped.
+    final = dict(line.split(b'=', 1) for line in proc.stdout.splitlines() if b'=' in line)
+    if final.get(b'progress') != b'end':
+        raise ValueError('decode_incomplete')
+    if final.get(b'frame', b'').strip() != str(frames).encode('ascii'):
+        raise ValueError('decode_frame_count')
+
+
+def check_segment(directory, name, result, ffmpeg=None):
+    if ffmpeg:
+        result['structure_ok'] = False
     if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
         raise ValueError('not_regular')
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -84,6 +117,14 @@ def check_segment(directory, name, result):
         del result['error_frame']
         if cursor != index:
             raise ValueError('frame_extent')
+        if ffmpeg:
+            result['structure_ok'] = True
+            decode_segment(ffmpeg, fd, frames)
+            after = os.fstat(fd)
+            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                raise ValueError('segment_changed')
+            result['decoded_frames'] = frames
         result.update(frames=frames, fps=fps)
     finally:
         os.close(fd)
@@ -104,13 +145,16 @@ def open_directory(path):
         os.close(fd)
 
 
-def audit(base, expected_segments=None):
+def audit(base, expected_segments=None, *, decode=False):
     if expected_segments is not None and not 1 <= expected_segments < 2**64:
         raise ValueError('invalid_expected_segments')
     parent, leaf = os.path.split(base)
     stem = leaf.removesuffix('.avi')
     if not stem or leaf in ('.', '..'):
         raise ValueError('invalid_base')
+    ffmpeg = shutil.which('ffmpeg') if decode else None
+    if decode and not ffmpeg:
+        raise ValueError('ffmpeg_unavailable')
     prefix = stem + '.'
     segments, invalid, missing = [], [], []
     with open_directory(Path(parent)) as directory:
@@ -135,7 +179,7 @@ def audit(base, expected_segments=None):
             expected = n + 1
             result = {'name': name, 'number': n}
             try:
-                check_segment(directory, name, result)
+                check_segment(directory, name, result, ffmpeg)
             except ValueError as exc:
                 result['error'] = str(exc)
             except OSError as exc:
@@ -152,6 +196,8 @@ def audit(base, expected_segments=None):
                   valid_frames=sum(s.get('frames', 0) for s in segments))
     if expected_segments is not None:
         report.update(expected_segments=expected_segments, unexpected_segments=sorted(unexpected))
+    if decode:
+        report['decode'] = True
     if not segments:
         report['error'] = 'no_segments'
     return report
@@ -161,9 +207,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', help='recording prefix, e.g. clip or clip.avi')
     parser.add_argument('--expected-segments', type=int, help='known final segment number')
+    parser.add_argument('--decode', action='store_true', help='also verify decoded frame counts with FFmpeg')
     args = parser.parse_args()
     try:
-        report = audit(args.base, args.expected_segments)
+        report = audit(args.base, args.expected_segments, decode=args.decode)
     except (ValueError, OSError) as exc:
         print(json.dumps({'ok': False, 'error': str(exc)}))
         return 2

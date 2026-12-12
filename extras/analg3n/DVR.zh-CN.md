@@ -30,6 +30,7 @@ build/video decoded.avi --segment-frames 300 --publish preview.shm < capture.s8
 ```sh
 python3 -B tools/avi_audit.py clip.avi
 python3 -B tools/avi_audit.py clip.avi --expected-segments 3
+python3 -B tools/avi_audit.py clip.avi --expected-segments 3 --decode
 ```
 
 标准输出为一份 JSON。退出码 `0` 表示检查通过，`1` 表示没有分段、缺段、编号异常或某段无法通过检查，`2` 表示基础路径或目录访问有误。命令行参数用法错误也返回 `2`，用法提示写入标准错误。
@@ -39,7 +40,13 @@ python3 -B tools/avi_audit.py clip.avi --expected-segments 3
 - 已知最后的编号时可传入 `--expected-segments`。第二条命令检查第 1 到 3 段，能发现末段缺失。多出的编号列入 `unexpected_segments`，退出码也为 1。请使用实际计划或记录的段数，文件大小上限可能导致提前切段。
 - `invalid_names` 列出同前缀下编号不合规的 `clip.<编号>.avi`。编号须为正整数，至少六位，仅按需补零。单文件 `clip.avi`、其他含点前缀及临时文件均忽略。
 
-检查器按本项目写入格式核对 RIFF 头、帧块边界、JPEG 首尾标记、填充和每条 `idx1`，不依赖 FFmpeg，不读取整片、不修复文件。它不解码图像，无法排除 JPEG 内部损坏或不同批次混用。目录各级和片段均拒绝符号链接，macOS 上请使用实际路径，如 `/private/tmp`。构建后运行 `python3 -B tools/test_avi_audit.py build` 可在临时目录复测。
+默认只按本项目写入格式核对 RIFF 头、帧块边界、JPEG 首尾标记、填充和每条 `idx1`。结构检查无需 FFmpeg，可能漏掉 JPEG 内部损坏。目录各级和片段均拒绝符号链接，macOS 上请使用实际路径，如 `/private/tmp`。构建后运行 `python3 -B tools/test_avi_audit.py build` 可在临时目录复测。
+
+加上 `--decode` 时，工具让本机 FFmpeg 从同一已打开的文件读取结构合格的片段，丢弃解码画面，核对输出帧数。不会写出新录像或修复原件。找不到 FFmpeg 时返回 `ffmpeg_unavailable` 和退出码 2。
+
+- 每段的 `structure_ok` 表示结构核对结果，`decoded_frames` 只在解码成功且帧数与索引一致时提供。`valid_frames` 只计通过全部所选检查的片段。
+- `decode_failed` 表示 FFmpeg 报错，也可能是本机版本不支持所需选项。`decode_incomplete` 表示没有收到完成记录，`decode_frame_count` 表示帧数不符。每段允许的秒数为帧数除以 20 后向下取整，最短 30 秒，超时记作 `decode_timeout`。任何一段失败都会使退出码为 1，其余段继续检查。
+- 成功解码无法证明画面内容正确或来自同一批录制。请在录制结束后运行。检查期间检测到文件变化会标记 `segment_changed`。
 
 ## 中断与重试
 
