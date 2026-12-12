@@ -12,10 +12,10 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 |---|---|---|
 | `s2_ap_hook.c` / `s2_ap_hook.ld` | Sparrow2 AP (Cortex-M7) | Volatile ITCM hook (`0x00051000`, builds `s2_ap_hook.bin` for N3 `0900` and `s2_ap_hook_g3.bin` via `-DTARGET_G3_1400` for G3 `1400`): opens `usb0bulk10` (`iface 10`), maps SHARERAM RW (`R12`), hard-blocks `TXDFE`, enforces `bw` in `{4, 5}` with a 35 ms post-lock RFIC settle delay, provides `CMD_TUNE_5G`, `CMD_SCAN_CH`, `CMD_IQ_CAPTURE`, `CMD_IQ_STREAM_I8`, `CMD_IQ_STREAM_RAW` (`25.52 MB/s` live on G3), `CMD_IQ_DEMOD_S8` (on-AP FM-S8), and target-agnostic `CMD_RESTORE_DIGITAL` (`cmd=14`). |
 | `s2_sdr_agent.c` / `s2_sdr.ld` | Sparrow2 AP (bare-metal) | Standalone LK-chainable probe agent for raw register & `RXDFE` inspection. |
-| `s2_sdr_daemon.c` | E3T Linux (ARM64) | Freestanding `-nostdlib` daemon (`~168 KB`, links `fm_cvbs_demod.c` + `analog_routes.c`): drives `usb0bulk10`, runs the selected `host16`/`host8`/`ap8`/`raw` route and `auto`/`ant2`/`ant3`/`rx0`/`rx1`/`mimo`/`div` antenna mode, renders live decoded NTSC/PAL video into `sdr-canvas.bin` when H-sync locks (or FFT/waterfall/Raceband fallback), runs the 47/67-ch scanner, handles `<100 ms` `DIGITAL ↔ ANALOG` switches, bridges IPC with `analog-menu` & `sdr-view`, and samples the receive cycle on demand (`gate-scan`) with a DMA-pointer stall watchdog (`stall`/`dma_ptr` in `analog.status`, `stall.flag` on an unrecovered stall). |
-| `fm_cvbs_demod.c` / `.h`, `test_fm_cvbs.c` | E3T Linux / Host | Freestanding NTSC/PAL FM-CVBS demodulator + synthetic 5.8 GHz FPV VTX host test suite (live-verified on real `5805 MHz` NTSC VTX); also hosts the `host8` int8 and `ap8` phase front-ends. NTSC and PAL chroma (PAL swinging burst), capture-gap staging (`fm_cvbs_reset_line()`), short-dropout repair and VBI blanking. Host suite: 16 tests. `ODJI_DUMP_CVBS` / `ODJI_DUMP_IQ16` write the NTSC composite / FM I/Q for an external TX; `ODJI_DUMP_PAL_CVBS` / `ODJI_DUMP_PAL_IQ16` write the same for the PAL 625i/50 test image. |
+| `s2_sdr_daemon.c` | E3T Linux (ARM64) | Freestanding `-nostdlib` daemon (`~168 KB`, links `fm_cvbs_demod.c` + `analog_routes.c`): drives `usb0bulk10`, runs the selected `host16`/`host8`/`ap8`/`raw` route and `auto`/`ant2`/`ant3`/`rx0`/`rx1`/`mimo`/`div` antenna mode, renders live decoded NTSC/PAL video into `sdr-canvas.bin` on synchronized fields (or FFT/waterfall/Raceband fallback), runs the 47/67-ch scanner, handles `<100 ms` `DIGITAL ↔ ANALOG` switches, bridges IPC with `analog-menu` & `sdr-view`, and samples the receive cycle on demand (`gate-scan`) with a DMA-pointer stall watchdog (`stall`/`dma_ptr` in `analog.status`, `stall.flag` on an unrecovered stall). |
+| `fm_cvbs_demod.c` / `.h`, `test_fm_cvbs.c` | E3T Linux / Host | Freestanding NTSC/PAL FM-CVBS demodulator + synthetic 5.8 GHz FPV VTX host test suite (live-verified on real `5805 MHz` NTSC VTX); also hosts the `host8` int8 and `ap8` phase front-ends. NTSC and PAL chroma (PAL swinging burst), capture-gap staging (`fm_cvbs_reset_line()`), short-dropout repair and VBI blanking. `ODJI_DUMP_CVBS` / `ODJI_DUMP_IQ16` write the NTSC composite / FM I/Q for an external TX; `ODJI_DUMP_PAL_CVBS` / `ODJI_DUMP_PAL_IQ16` write the same for the PAL 625i/50 test image. |
 | `fm_s8_ap.h` / `tools/gen_atan_lut.py` | Sparrow2 AP / Host | Clean-room fixed-point FM-S8 discriminator: 256-entry `atan` LUT, `127` codes ≈ π rad; generated table, host accuracy/antisymmetry test. |
-| `analog_routes.c` / `.h`, `test_analog_routes.c` | E3T Linux / Host | Antenna/route mapping for **all 23 modes** (AUTO, 4 singles, 6 pairs x MIMO/DIV/COMBINE; raw `0xNN`/`div:0xNN` specs), N3/G3 chain scan and pair tables, per-frame diversity selector, sign-aligned combiner, shared pair statistics. |
+| `analog_routes.c` / `.h`, `test_analog_routes.c` | E3T Linux / Host | Antenna/route mapping for **all 24 modes** (AUTO, 4 singles, 6 pairs x MIMO/DIV/COMBINE and ANT2+ANT3 MRC, raw `0xNN`/`div:0xNN` specs), N3/G3 chain scan and pair tables, per-frame diversity selector, sign-aligned combiner, shared pair statistics. |
 | `analog_offline.c` | Host PC | Offline decoder for `host16`/`host8`/`ap8` captures → PPM (companion to the RAW route and `s2_usb3_ctl`). |
 | `analog_matrix.sh` | Host PC | Live route × antenna matrix runner: writes `analog.cmd`, reads `analog.status`, and emits a CSV for N3/G3. |
 | `analog_ctl.sh` | Host PC | One-line toggle helper: `route`, `antenna`, `scan`, `mode`, `status`, `matrix`. |
@@ -30,15 +30,15 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 
 ## Analog routes & antenna toggles
 
-Every live path is selectable at runtime. The same choices are exposed by the
-daemon CLI, `analog.cmd`, `analog.status`, the analog-menu rows, and the
-launcher environment.
+The daemon accepts the following settings. The menu can also change the
+route, antenna, standard and AP8 latency during playback.
 
 | Toggle | Values | Effect |
 |---|---|---|
 | `--route` / `set-route` | `host16`, `host16raw`, `host8`, `ap8`, `raw` | where the FM discriminator runs |
+| `--latency` / `set-latency` | `normal`, `low` | AP8 only. The explicit command line takes precedence over the menu setting on startup. |
 | `--std` / `set-standard` | `auto`, `ntsc`, `pal` (`0`/`1`/`2`) | force the video standard instead of auto-detecting it; `auto` resumes detection at the next V-sync |
-| `--ant` / `set-antenna` | `auto`, `ant2`, `ant3`, `rx0`, `rx1`, `mimo`, `div`, `combine`, `mimo01`..`mimo13`, `div01`..`div13`, `combine01`..`combine13`, `0xNN`, `mask:0xNN`, `div:0xNN`, `combine:0xNN` | which RXDFE chain(s) feed the dump engine, and how a pair is used |
+| `--ant` / `set-antenna` | `auto`, `ant2`, `ant3`, `rx0`, `rx1`, `mimo`, `div`, `combine`, `mrc`, `mimo01`..`mimo13`, `div01`..`div13`, `combine01`..`combine13`, `0xNN`, `mask:0xNN`, `div:0xNN`, `combine:0xNN` | which RXDFE chain(s) feed the dump engine, and how a pair is used |
 | `--target` | `n3`, `g3` | 2-chain (N3) or 4-chain (G3) AUTO scan |
 | `ant-scan` | action | probe the chains and update the AUTO choice |
 | `ant-survey` | action | probe every single chain + every pair, write `ant-survey.csv` |
@@ -59,16 +59,26 @@ RF power measurement; use `ant`/`scan` for RF RMS. Repeated AP8 runs can leave
 the volatile hook endpoint unresponsive; re-run `s2_ap_bringup.py` if a fresh
 daemon reports `ping failed` after AP8.
 
-### Sticky analog video
+### Field timing and video status
 
-Once the FM-CVBS demod produces a field, the daemon keeps publishing the analog
-video canvas (last frame, with `HOLD` in the HUD during a transient unlock)
-instead of flashing back to the spectrum/meters canvas.  Channel, search and
-digital changes reset the state, so a new tune shows the scanner until it locks
-again.  The decision is isolated in `video_state.h` and covered by
-`test_video_state.c` (`video_state host test: ALL PASS`).  The daemon also
-relaxes its per-loop sleep from 30 ms to 5 ms while video is held, and the
-canvas floor is 16 ms, to keep the field rate up.
+AP8 defaults to NORMAL. LOW keeps the same USB request and consumes the
+reply in 128 KiB blocks (64 KiB at half rate). Each block contains about
+8.53 ms of samples. The decoder publishes each synchronized field as it
+finishes. NORMAL publishes at most once after the full reply. Actual
+latency depends on buffering, transfer timing and display refresh.
+
+`analog.status` distinguishes synchronized fields (`synced_fields`, `field_hz`)
+from successful video writes (`video_published`, `canvas_hz`). A free-running
+field with no vertical sync does not qualify. `video_age_ms` is the age
+of the last synchronized field, or -1 before the first. `video_live` requires
+an age below 250 ms. The last published picture remains available during a
+dropout (`video_sticky`). `max_gap_ms` includes the current gap after a
+successful publication. A new tune or route resets the counters.
+
+Run `sh sdr/test_receiver.sh` from the repository root for the host suite.
+`sh sdr/run_quality.sh` emits CSV for 24 deterministic PAL/NTSC scenes.
+The [report tool](../tools/receiver-report/README.md) summarizes saved
+status files without connecting to a device.
 
 ### Choosing a route
 
@@ -108,8 +118,8 @@ canvas floor is 16 ms, to keep the field rate up.
 already running and writes one CSV row per route/antenna pair:
 
 ```sh
-./sdr/analog_matrix.sh                    # N3: 4 routes x 6 real N3 choices
-ODJI_TARGET=g3 ./sdr/analog_matrix.sh     # G3: all 23 choices (4 singles + 6 pairs x 3 roles + AUTO)
+./sdr/analog_matrix.sh                    # N3: 4 routes x 7 N3 choices
+ODJI_TARGET=g3 ./sdr/analog_matrix.sh     # G3: all 24 choices including MRC
 ODJI_ROUTES="host16 host16raw host8 raw ap8" ./sdr/analog_matrix.sh  # +AP8
 ODJI_ANT_FULL=1 ./sdr/analog_matrix.sh    # probe G3-only modes on N3 (fallback check)
 ODJI_FREQ=5658 ODJI_SECS=6 ./sdr/analog_matrix.sh
@@ -118,7 +128,9 @@ ODJI_FREQ=5658 ODJI_SECS=6 ./sdr/analog_matrix.sh
 Each row records `route`, `antenna`, the daemon-reported `route_status`,
 `ant_mode`, `ant_mask`, `ant_word`, `signal_db`, `frames`, `hsync`, `cvbs`,
 the per-chain `ant_scan` RMS list (`0x04:123;0x08:98`) and a `match` flag that
-confirms the daemon actually applied the requested route/antenna.
+checks the reported route and antenna. Additional columns include the latency
+mode, synchronized field and canvas rates, video freshness, longest gap,
+selected lane, both quality estimates and switch count.
 
 Live evidence from 2026-12-08:
 
@@ -160,17 +172,22 @@ Quick toggles without opening the menu:
 ./sdr/analog_ctl.sh status
 ```
 
-Antenna modes: `AUTO` probes each single chain and picks the strongest;
+During playback `AUTO` keeps the current chain while fields arrive. After
+600 ms without a synchronized field it advances one chain using the next
+normal receive window. RAW capture is excluded. A manual scan still probes
+the available chains.
 `ANT2`/`ANT3` are the N3/G3 2×2 pair; `RX0`/`RX1` are the extra G3 chains.
 Every two-chain pair has three roles: `MIMOxx` captures both lanes, `DIVxx`
-selects the stronger lane per frame (`odji_div_choose`), and `COMBINExx`
+prefers the cleaner FM lane with a power tie-break and hysteresis, and `COMBINExx`
 phase-aligns the two lanes by a 0/180° sign and sums them (equal-gain, not full
 calibrated MRC). `xx` is `01` (RX0+RX1), `02` (RX0+ANT2), `03` (RX0+ANT3),
 `12` (RX1+ANT2), `13` (RX1+ANT3) or the default `23` (ANT2+ANT3, also called
 plain `MIMO`/`DIV`/`COMBINE`). Raw masks (`0x05`, `div:0x05`, `combine:0x0a`)
 select any pair directly.
-The AP8 and HOST8 routes use a short pair probe first so DIV works there too;
-their single-lane streams use DIV when COMBINE is requested. `ant-survey`
+On HOST16 and HOST16RAW, `mrc` combines ANT2 and ANT3 using measured
+complex correlation. Weak correlation or a large amplitude imbalance
+selects one lane. On AP8 and HOST8, DIV, COMBINE and MRC all use a
+short probe to select one lane for the single-lane stream. `ant-survey`
 probes every single chain and every pair and writes `ant-survey.csv`.
 
 The goggle antennas are integrated LHCP. Software diversity cannot recover a
@@ -181,7 +198,7 @@ handle multipath and fading.
 Host verification is part of `./build.sh`:
 
 ```
-analog_routes host test: ALL PASS (23 modes, 6 G3 pairs)
+analog_routes host test: ALL PASS (24 modes, 6 G3 pairs)
 FM-S8 phase LUT: max error 1.070 codes
 TEST1 15.36M 25dB ... psnr=25.02dB
 TEST4 15.36M AP8 LUT PHASE ... psnr=24.94dB

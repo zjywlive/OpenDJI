@@ -6,8 +6,8 @@
 # reads analog.status; it does not touch the hook or stock firmware.
 #
 # Usage:
-#   ./sdr/analog_matrix.sh                 # N3, all 6 real N3 antenna choices
-#   ODJI_TARGET=g3 ./sdr/analog_matrix.sh  # G3, all 23 choices (4 singles + 6 pairs x 3 roles + auto)
+#   ./sdr/analog_matrix.sh                 # N3, all 7 N3 antenna choices
+#   ODJI_TARGET=g3 ./sdr/analog_matrix.sh  # G3, all 24 choices (4 singles + 6 pairs x 3 roles + auto + mrc)
 #   ODJI_ANT_FULL=1 ./sdr/analog_matrix.sh # also probe G3-only modes on N3 (fallback check)
 #   ODJI_FREQ=5658 ODJI_SECS=6 ./sdr/analog_matrix.sh
 #   ODJI_DIR=/data/local/odji ./sdr/analog_matrix.sh
@@ -28,15 +28,15 @@ DIR="${ODJI_DIR:-/data/local/tmp/odji}"
 # AP8 last: it is the most CPU/AXI-sensitive route and can reset the AP.
 ROUTES="${ODJI_ROUTES:-host16 host16raw host8 raw}"
 # Every capturable antenna choice.  xx = 01/02/03/12/13/23 are the six chain
-# pairs; MIMO captures both lanes, DIV selects the stronger, COMBINE sums them.
+# pairs; MIMO captures both lanes, DIV prefers cleaner FM. MRC is available for ANT2+ANT3.
 ALL_ANTS="auto ant2 ant3 rx0 rx1 mimo div mimo01 combine div01 combine01 \
 mimo02 div02 combine02 mimo03 div03 combine03 \
-mimo12 div12 combine12 mimo13 div13 combine13"
+mimo12 div12 combine12 mimo13 div13 combine13 mrc"
 if [ "$TARGET" = "g3" ] || [ "${ODJI_ANT_FULL:-0}" = "1" ]; then
     ANTS="${ODJI_ANTS:-$ALL_ANTS}"
 else
     # N3 has only ANT2/ANT3, so these are all real N3 combinations.
-    ANTS="${ODJI_ANTS:-auto ant2 ant3 mimo div combine}"
+    ANTS="${ODJI_ANTS:-auto ant2 ant3 mimo div combine mrc}"
 fi
 
 case "$FREQ" in *[!0-9]*) echo "ERROR: ODJI_FREQ must be numeric MHz" >&2; exit 2;; esac
@@ -65,7 +65,7 @@ if ! adb_sh "ps -A 2>/dev/null | grep -q '[s]2_sdr_daemon'"; then
     exit 1
 fi
 
-echo "route,antenna,route_status,ant_mode,ant_mask,ant_word,signal_db,frames,hsync,cvbs,ant_scan,match" > "$OUT"
+echo "route,antenna,route_status,ant_mode,ant_mask,ant_word,signal_db,frames,hsync,cvbs,ant_scan,match,latency,video_live,field_hz,canvas_hz,max_gap_ms,rx_lane,quality0,quality1,ant_switches" > "$OUT"
 
 field() {
     # field <status-text> <key>
@@ -109,7 +109,11 @@ for r in $ROUTES; do
         if [ "$rs" != "$r" ] || [ "$am" != "$a" ]; then
             match="no"
         fi
-        echo "$r,$a,$rs,$am,$mask,$word,$db,$fr,$hs,$cv,$scan,$match" >> "$OUT"
+        metrics=""
+        for key in latency video_live field_hz canvas_hz max_gap_ms rx_lane quality0 quality1 ant_switches; do
+            metrics="$metrics,$(field "$st" "$key")"
+        done
+        echo "$r,$a,$rs,$am,$mask,$word,$db,$fr,$hs,$cv,$scan,$match$metrics" >> "$OUT"
         echo "$r/$a -> dbm=$db frames=$fr hsync=$hs cvbs=$cv route=$rs ant=$am mask=$mask match=$match"
     done
 done

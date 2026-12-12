@@ -153,7 +153,9 @@ typedef struct {
     /* Telemetry / lock diagnostics */
     uint32_t hsync_count;
     uint32_t vsync_count;
-    uint32_t frames_completed;
+    uint32_t frames_completed;  /* includes free-running wraps */
+    uint32_t synced_fields;     /* vertical pulse with real horizontal sync */
+    uint32_t field_start_hsync;
     /* Samples between the last two V-syncs.  This is the only measurement that
      * separates 50 Hz PAL (20.00 ms) from 59.94 Hz NTSC (16.68 ms) without
      * needing a full field in one buffer: the gap is in demod-rate samples, so
@@ -223,6 +225,12 @@ void fm_cvbs_set_gap(fm_cvbs_demod_t *d, uint32_t missing_samples);
 int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count, uint32_t seq);
+
+/* Invoke on_field synchronously at a synced field boundary, before the
+ * next samples can overwrite its pixels. The return value still includes
+ * free-running wraps for compatibility with fm_cvbs_push_phase_i8. */
+int fm_cvbs_push_phase_stream(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,
+                              uint32_t seq, void (*on_field)(void *), void *context);
 
 /* Convenience helper: scale active field (640 x out_h) into a target 640x360 ARGB canvas. */
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);

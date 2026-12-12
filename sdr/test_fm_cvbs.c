@@ -23,6 +23,7 @@
 
 #include "fm_cvbs_demod.h"
 #include "fm_s8_ap.h"
+#include "receiver_policy.h"
 
 #define TWO_PI 6.28318530717958647692
 
@@ -463,6 +464,41 @@ static int check_strided(const fm_cvbs_demod_t *expected, int fields,
     return 0;
 }
 
+/* AP8 carries one phase byte per sample. At either rate a low-latency
+ * block spans 8.53 ms, less than one NTSC field. Before any clock gating,
+ * each completed field must be visible in a separate push. */
+static void count_field(void *arg)
+{
+    (*(unsigned *)arg)++;
+}
+
+static int check_ap8_chunks(const int8_t *ph, uint32_t count, uint32_t rate, uint32_t block)
+{
+    static fm_cvbs_demod_t whole, split;
+    fm_cvbs_init(&whole, rate, 1);
+    fm_cvbs_init(&split, rate, 1);
+    int expected = fm_cvbs_push_phase_i8(&whole, ph, count, 1);
+    uint32_t seq = 0;
+    int fields = 0, updates = 0;
+    unsigned callbacks = 0;
+    for (uint32_t off = 0; off < count; off += block) {
+        uint32_t n = count - off < block ? count - off : block;
+        uint32_t before = split.frames_completed;
+        fields += fm_cvbs_push_phase_stream(&split, ph + off, n, ++seq, count_field, &callbacks);
+        if (split.frames_completed != before) updates++;
+    }
+    int same = memcmp(whole.fb, split.fb, sizeof whole.fb) == 0;
+    printf("AP8 rate=%u block=%u fields=%d/%d updates=%d same_fb=%d\n",
+           rate, block, fields, expected, updates, same);
+    if (expected < 2 || fields != expected || updates != fields || !same ||
+        callbacks != whole.synced_fields || callbacks != (unsigned)expected ||
+        whole.frames_completed != split.frames_completed || split.sample_pos != count) {
+        fprintf(stderr, "FAIL AP8 low-latency chunks at %u Hz\n", rate);
+        return 1;
+    }
+    return 0;
+}
+
 /* Degradation sweep: the published "where does colour let go, where does luma
  * hold" curve.  Runs NTSC 15.36 MSPS at 30..0 dB in 1 dB steps and writes one
  * CSV row per point.  Enabled by ODJI_SWEEP_CSV=<path>; no hardware needed. */
@@ -587,6 +623,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST3\n");
             failures++;
         }
+        int8_t *ph = iq_to_fm_s8(iq, nsamp);
+        failures += check_ap8_chunks(ph, nsamp, 7680000u, odji_ap8_block(1, 1));
+        free(ph);
         free(iq);
     }
 
@@ -615,6 +654,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST4\n");
             failures++;
         }
+        failures += check_ap8_chunks(ph, nsamp, 15360000u, odji_ap8_block(1, 0));
         free(ph);
         free(iq);
     }
@@ -1054,9 +1094,23 @@ int main(int argc, char **argv)
         free(iq);
     }
 
-    /* Test 20: gap-tolerant flywheel.  Feed 4 ms windows separated by 56 ms of
-     * missing signal (the measured device duty) and compare the reconstructed
-     * field with and without keeping the row across the gap. */
+    /* A free-running line clock also completes fields in noise. It must
+     * never trigger the display callback without real sync pulses. */
+    {
+        static int8_t silence[65536];
+        static fm_cvbs_demod_t d;
+        unsigned callbacks = 0;
+        fm_cvbs_init(&d, 15360000u, 1);
+        for (unsigned n = 1; n <= 16; ++n)
+            fm_cvbs_push_phase_stream(&d, silence, sizeof silence, n, count_field, &callbacks);
+        if (!d.frames_completed || d.synced_fields || callbacks) {
+            fprintf(stderr, "FAIL free-running fields flagged as live video\n");
+            failures++;
+        }
+    }
+
+    /* Test 20: continuous PAL in 4 ms windows must match a single push.
+     * Also observe a different input with 57 ms of actual loss per gap. */
     {
         static uint32_t ref_gap[640 * 288];
         for (int y = 0; y < 288; y++)
@@ -1069,76 +1123,51 @@ int main(int argc, char **argv)
         int16_t *iq = synthesize_pal_fm_iq(ref_gap, 15360000u, 40, 30.0f, 0.0f,
                                            4000000.0f, 1, &nsamp);
         const uint32_t win = 15360000u / 250u;         /* 4 ms */
-        const uint32_t gap = 15360000u / 1000u * 57u;  /* 57 ms missing: not a multiple of the 20 ms field, so the slice drifts */
-        double ps[4] = {0.0, 0.0, 0.0, 0.0};
-        double ps_best_field[4] = {0.0, 0.0, 0.0, 0.0};
-        for (int mode = 0; mode < 4; mode++) {
-            fm_cvbs_demod_t d;
+        const uint32_t gap = 15360000u / 1000u * 57u;
+        static fm_cvbs_demod_t whole, d;
+        fm_cvbs_init(&whole, 15360000u, 1);
+        fm_cvbs_set_std(&whole, CVBS_STD_PAL);
+        int expected = fm_cvbs_push_i16(&whole, iq, nsamp, 1);
+        fm_cvbs_init(&d, 15360000u, 1);
+        fm_cvbs_set_std(&d, CVBS_STD_PAL);
+        int fields = 0;
+        uint32_t seq = 0;
+        for (uint32_t off = 0; off < nsamp; off += win) {
+            /* off and n count complex pairs, each occupying two int16 words. */
+            uint32_t n = nsamp - off < win ? nsamp - off : win;
+            fields += fm_cvbs_push_i16(&d, iq + 2u * off, n, ++seq);
+        }
+        int same = memcmp(whole.fb, d.fb, sizeof d.fb) == 0;
+        printf("TEST20 PAL 4ms: windows=%u fields=%d/%d same_fb=%d psnr=%.2f/%.2f dB\n",
+               seq, fields, expected, same, compute_luma_psnr_h(ref_gap, d.fb, 288),
+               compute_luma_psnr_h(ref_gap, whole.fb, 288));
+        if (expected < 38 || fields != expected || d.frames_completed != whole.frames_completed ||
+            d.sample_pos != nsamp || !same) {
+            fprintf(stderr, "FAIL TEST20 PAL chunk continuity\n");
+            failures++;
+        }
+
+        /* A missing window must break the sequence in both trials. Only
+         * the second declares the lost sample count for row prediction.
+         * A partial framebuffer is not a completed field, so report counts
+         * only. Recovery under this sparse sampling remains experimental. */
+        for (int predict = 0; predict < 2; predict++) {
             fm_cvbs_init(&d, 15360000u, 1);
             fm_cvbs_set_std(&d, CVBS_STD_PAL);
-            uint32_t off = 0, seq = 1;
-            int nwin = 0;
-            if (mode == 2) {
-                /* Control: continuous feed, no gaps at all. */
-                fm_cvbs_push_i16(&d, iq, nsamp, 1);
-                nwin = 1;
-            } else if (mode == 3) {
-                /* Control: same 4 ms chunking, but no missing samples. */
-                while (off + win <= nsamp) {
-                    fm_cvbs_set_gap(&d, 0u);
-                    fm_cvbs_push_i16(&d, iq + off, win, seq++);
-                    off += win;
-                    nwin++;
+            uint32_t windows = 0;
+            for (uint32_t off = 0; off + win <= nsamp; off += win + gap) {
+                if (windows) fm_cvbs_set_gap(&d, predict ? gap : 0u);
+                fm_cvbs_push_i16(&d, iq + 2u * off, win, 1u + 2u * windows);
+                windows++;
+                if (d.gap_missing_samples != 0u) {
+                    fprintf(stderr, "FAIL TEST20 pending gap after discontinuity\n");
+                    failures++;
+                    break;
                 }
-            } else {
-                uint32_t prev_fields = 0;
-                double best_field_ps = 0.0;
-                while (off + win <= nsamp) {
-                    fm_cvbs_set_gap(&d, mode ? gap : 0u);
-                    fm_cvbs_push_i16(&d, iq + off, win, seq++);
-                    off += win + gap;
-                    nwin++;
-                    if (d.frames_completed != prev_fields) {
-                        prev_fields = d.frames_completed;
-                        double p = compute_luma_psnr_h(ref_gap, d.fb, 288);
-                        if (p > best_field_ps) best_field_ps = p;
-                    }
-                }
-                ps_best_field[mode] = best_field_ps;
             }
-            ps[mode] = compute_luma_psnr_h(ref_gap, d.fb, 288);
-            /* A constant row offset destroys PSNR without losing data, so also
-             * report the best vertical shift and its PSNR. */
-            int best_shift = 0;
-            double best_ps = -1.0;
-            for (int sh = -8; sh <= 8; sh++) {
-                double se = 0.0;
-                int cnt = 0;
-                for (int y = 12; y < 276; y++) {
-                    int ry = y + sh;
-                    if (ry < 0 || ry >= 288) continue;
-                    for (int x = 0; x < 640; x++) {
-                        double a = (double)((d.fb[y * 640 + x] >> 16) & 0xffu);
-                        double b = (double)((ref_gap[ry * 640 + x] >> 16) & 0xffu);
-                        se += (a - b) * (a - b);
-                        cnt++;
-                    }
-                }
-                double mse = cnt ? se / cnt : 1e9;
-                double p = (mse <= 1e-9) ? 99.0 : 10.0 * log10(255.0 * 255.0 / mse);
-                if (p > best_ps) { best_ps = p; best_shift = sh; }
-            }
-            int rows = 0;
-            for (int y = 0; y < 288; y++) if (d.row_written[y]) rows++;
-            printf("TEST20 %-9s: windows=%d fields=%u rows=%d interp=%u psnr=%.2f dB (best field %.2f, best shift %+d -> %.2f)\n",
-                   mode == 2 ? "CONTINUOUS" : mode == 3 ? "CHUNKED" :
-                   mode ? "GAP-AWARE" : "RESET",
-                   nwin, d.frames_completed, rows, d.interp_rows, ps[mode],
-                   ps_best_field[mode], best_shift, best_ps);
+            printf("TEST20 57ms gap (observation) %s: windows=%u completed_fields=%u\n",
+                   predict ? "GAP-AWARE" : "RESET", windows, d.frames_completed);
         }
-        /* Informational for now: the gap-aware path is NOT enabled in the
-         * daemon (it keeps the row but the interlaced half-line offset and the
-         * last-field metric still need work).  Print, do not fail. */
         free(iq);
     }
 

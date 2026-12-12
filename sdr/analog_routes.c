@@ -338,8 +338,8 @@ int odji_pair_stats(const int16_t *iq, uint32_t npairs,
         int32_t dq0 = (int32_t)iq[4u * k + 1u] - m0q;
         int32_t di1 = (int32_t)iq[4u * k + 2u] - m1i;
         int32_t dq1 = (int32_t)iq[4u * k + 3u] - m1q;
-        e0 += (uint64_t)(di0 * di0 + dq0 * dq0);
-        e1 += (uint64_t)(di1 * di1 + dq1 * dq1);
+        e0 += (uint64_t)((int64_t)di0 * di0 + (int64_t)dq0 * dq0);
+        e1 += (uint64_t)((int64_t)di1 * di1 + (int64_t)dq1 * dq1);
         dot += (int64_t)di0 * di1 + (int64_t)dq0 * dq1;
     }
     if (out_pow0) *out_pow0 = e0;
@@ -395,6 +395,47 @@ void odji_combine_i16(const int16_t *iq, uint32_t npairs, int sign, int16_t *out
     }
 }
 
+/* w[k] = x[k] * conj(x[k-1]) carries the FM phase increment. Compare
+ * w at one- and four-sample lags after removing their mean. The second
+ * lag retains evidence from chroma-rich lines with weak adjacent correlation.
+ * A constant carrier alone should not win. Use float to avoid overflow.
+ * A broadband noise lane has little correlation even at high amplitude.
+ * This is a relative hint; filtered noise and other FM can also score well. */
+int odji_iq_quality(const int16_t *iq, uint32_t npairs, unsigned lane)
+{
+    if (!iq || lane > 1 || npairs < 256u) return -1;
+    uint32_t n = npairs > 8192u ? 8192u : npairs;
+    const int16_t *p = iq + 4ull * (npairs - n) + 2u * lane;
+    int32_t si = 0, sq = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        si += p[4*k];
+        sq += p[4*k+1];
+    }
+    float mi = (float)si / n, mq = (float)sq / n;
+    float pi = p[0] - mi, pq = p[1] - mq;
+    float re = 0, im = 0, power = 0, corr = 0, last_r = 0, last_i = 0;
+    float hist_r[4] = {0}, hist_i[4] = {0}, corr4 = 0;
+    for (uint32_t k = 1; k < n; k++) {
+        float i = p[4*k] - mi, q = p[4*k+1] - mq;
+        float r = pi*i + pq*q, t = pi*q - pq*i;
+        re += r;
+        im += t;
+        power += r*r + t*t;
+        corr += last_r*r + last_i*t;
+        unsigned slot = k & 3u;
+        corr4 += hist_r[slot]*r + hist_i[slot]*t;
+        hist_r[slot] = last_r = r;
+        hist_i[slot] = last_i = t;
+        pi = i; pq = q;
+    }
+    float mean_power = (re*re + im*im) / (n - 1u);
+    float variance = power - mean_power;
+    if (corr4 > corr) corr = corr4;
+    if (variance <= 0.005f * power || corr <= mean_power) return 0;
+    float score = 100.0f * (corr - mean_power) / variance;
+    return score < 100.0f ? (int)(score + 0.5f) : 100;
+}
+
 int odji_div_choose(const int16_t *iq, uint32_t npairs,
                     uint64_t *out_pow0, uint64_t *out_pow1)
 {
@@ -423,11 +464,17 @@ int odji_div_choose(const int16_t *iq, uint32_t npairs,
         int32_t dq0 = (int32_t)iq[4u * k + 1u] - m0q;
         int32_t di1 = (int32_t)iq[4u * k + 2u] - m1i;
         int32_t dq1 = (int32_t)iq[4u * k + 3u] - m1q;
-        e0 += (uint64_t)(di0 * di0 + dq0 * dq0);
-        e1 += (uint64_t)(di1 * di1 + dq1 * dq1);
+        e0 += (uint64_t)((int64_t)di0 * di0 + (int64_t)dq0 * dq0);
+        e1 += (uint64_t)((int64_t)di1 * di1 + (int64_t)dq1 * dq1);
     }
     if (out_pow0) *out_pow0 = e0;
     if (out_pow1) *out_pow1 = e1;
+    int q0 = odji_iq_quality(iq, npairs, 0);
+    int q1 = odji_iq_quality(iq, npairs, 1);
+    /* Short probes have higher correlation variance. */
+    int margin = npairs < 4096u ? 8 : 4;
+    if (q0 > q1 + margin) return 0;
+    if (q1 > q0 + margin) return 1;
     return (e1 > e0) ? 1 : 0;
 }
 
@@ -436,21 +483,33 @@ static int16_t clip_sample(float x)
     return x > 32767 ? 32767 : x < -32768 ? -32768 : (int16_t)x;
 }
 
+/* Eight contiguous spans, spread from head to tail. Uniformly decimating
+ * individual samples can alias even a simple periodic input to DC. */
+static inline uint32_t mrc_sample(uint32_t k, uint32_t skip)
+{
+    return k + (uint32_t)((uint64_t)(k / 1024u) * skip / 7u);
+}
+
 /* Estimate the relative complex channel from a common window. With equal
  * noise on both receivers, conjugate channel weights approximate MRC. Use
  * the stronger lane as reference so a silent lane contributes zero. */
-void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out)
+int odji_mrc_i16_selected(const int16_t *iq, uint32_t npairs,
+                          int preferred, int16_t *out)
 {
-    if (!iq || !out || !npairs) return;
+    if (!iq || !out || !npairs || preferred < -1 || preferred > 1) return -1;
+    /* Sample across the window. A phase flip after the first 8192 pairs
+     * can otherwise turn the weighted sum into near cancellation. */
     uint32_t n = npairs > 8192u ? 8192u : npairs;
+    uint32_t skip = npairs - n;
     int32_t dc[4] = {0};
     for (uint32_t k = 0; k < n; k++)
-        for (int j = 0; j < 4; j++) dc[j] += iq[4u*k + j];
+        for (int j = 0; j < 4; j++) dc[j] += iq[4ull*mrc_sample(k, skip) + j];
     for (int j = 0; j < 4; j++) dc[j] /= (int32_t)n;
     int64_t power0 = 0, power1 = 0, re = 0, im = 0;
     for (uint32_t k = 0; k < n; k++) {
-        int64_t i = iq[4u*k] - dc[0], q = iq[4u*k+1] - dc[1];
-        int64_t u = iq[4u*k+2] - dc[2], v = iq[4u*k+3] - dc[3];
+        const int16_t *p = iq + 4ull*mrc_sample(k, skip);
+        int64_t i = p[0] - dc[0], q = p[1] - dc[1];
+        int64_t u = p[2] - dc[2], v = p[3] - dc[3];
         power0 += i*i + q*q;
         power1 += u*u + v*v;
         re += i*u + q*v;
@@ -458,8 +517,22 @@ void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out)
     }
     unsigned a = power0 >= power1 ? 0 : 2, b = 2 - a;
     float power = (float)(a ? power1 : power0);
-    float x = power ? (float)re / power : 0;
-    float y = power ? (float)(a ? -im : im) / power : 0;
+    float weaker = (float)(a ? power0 : power1);
+    float cross2 = (float)re * re + (float)im * im;
+    /* Require normalized correlation >= 0.6, and at most a 4:1 amplitude
+     * difference. The guard uses no square root and admits fixed phase offsets. */
+    if (n < 256u || !weaker || weaker*16.0f < power || cross2 < 0.36f*power*weaker) {
+        if (!weaker) preferred = (int)(a / 2);
+        else if (preferred < 0) preferred = odji_div_choose(iq, npairs, 0, 0);
+        unsigned lane = 2u * (unsigned)preferred;
+        for (uint32_t k = 0; k < npairs; k++, iq += 4) {
+            out[2u*k] = clip_sample(iq[lane] - dc[lane]);
+            out[2u*k+1] = clip_sample(iq[lane+1] - dc[lane+1]);
+        }
+        return preferred;
+    }
+    float x = (float)re / power;
+    float y = (float)(a ? -im : im) / power;
     float scale = 1.0f / (1.0f + x*x + y*y);
     for (uint32_t k = 0; k < npairs; k++, iq += 4) {
         float i = iq[a] - dc[a], q = iq[a+1] - dc[a+1];
@@ -467,4 +540,10 @@ void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out)
         out[2u*k]   = clip_sample((i + x*u - y*v) * scale);
         out[2u*k+1] = clip_sample((q + y*u + x*v) * scale);
     }
+    return 2;
+}
+
+void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out)
+{
+    odji_mrc_i16_selected(iq, npairs, -1, out);
 }

@@ -4,6 +4,7 @@
 #   ./sdr/analog_ctl.sh route host16|host16raw|host8|ap8|raw
 #   ./sdr/analog_ctl.sh antenna auto|ant2|ant3|rx0|rx1|mimo|div|combine|mrc|mimo01..13|div01..13|combine01..13
 #   ./sdr/analog_ctl.sh antenna 0x05|mask:0x05|div:0x05|combine:0x05
+#   ./sdr/analog_ctl.sh latency normal|low  # AP8 only
 #   ./sdr/analog_ctl.sh scan
 #   ./sdr/analog_ctl.sh survey           # every single chain + every pair
 #   ./sdr/analog_ctl.sh mode analog [MHz] | mode digital
@@ -19,7 +20,7 @@ DIR="${ODJI_DIR:-/data/local/tmp/odji}"
 [[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "/$DIR/" != */../* ]] || { echo "Invalid ODJI_DIR" >&2; exit 2; }
 
 usage() {
-    sed -n '2,14p' "$0"
+    sed -n '2,15p' "$0"
     exit 2
 }
 
@@ -41,6 +42,12 @@ case "$cmd" in
         [ $# -ge 1 ] || usage
         send "set-antenna $1"
         echo "antenna -> $1"
+        ;;
+    latency)
+        case "${1:-}" in
+            normal|low) send "set-latency $1"; echo "latency -> $1" ;;
+            *) usage ;;
+        esac
         ;;
     scan)
         send "ant-scan"

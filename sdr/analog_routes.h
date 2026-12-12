@@ -25,7 +25,7 @@ typedef enum {
     ODJI_ANT_RX0  = 3,       /* 0x01 single, G3 */
     ODJI_ANT_RX1  = 4,       /* 0x02 single, G3 */
     ODJI_ANT_MIMO = 5,       /* 0x0c ANT2+ANT3, capture both */
-    ODJI_ANT_DIV  = 6,       /* 0x0c ANT2+ANT3, select stronger per frame */
+    ODJI_ANT_DIV  = 6,       /* 0x0c ANT2+ANT3, quality-first selection */
     ODJI_ANT_MIMO01 = 7,     /* 0x03 RX0+RX1, capture both, G3 */
     ODJI_ANT_COMBINE = 8,    /* 0x0c ANT2+ANT3, phase-aligned sum */
     ODJI_ANT_DIV01 = 9,      /* 0x03 RX0+RX1, select, G3 */
@@ -50,7 +50,7 @@ typedef enum {
 typedef enum {
     ODJI_ANT_ROLE_SINGLE = 0,
     ODJI_ANT_ROLE_MIMO = 1,    /* capture both lanes, demod lane 0 */
-    ODJI_ANT_ROLE_DIV = 2,     /* measure both, use the stronger lane */
+    ODJI_ANT_ROLE_DIV = 2,     /* measure both, prefer cleaner FM */
     ODJI_ANT_ROLE_COMBINE = 3  /* phase-align and sum both lanes */
 } odji_ant_role_t;
 
@@ -115,9 +115,15 @@ uint32_t odji_ant_pair_high(uint32_t mask);
  * role; a two-bit mask maps to the matching MIMO/DIV/COMBINE entry. */
 odji_ant_mode_t odji_ant_mode_from_mask(uint32_t mask, odji_ant_role_t role);
 
+/* Short-window FM quality proxy for one lane of [I0,Q0,I1,Q1].
+ * 0..100 measures correlation of varying phase increments, not video lock
+ * or calibrated RF SNR. Returns -1 on bad input or fewer than 256 pairs. */
+int odji_iq_quality(const int16_t *iq, uint32_t npairs, unsigned lane);
+
 /* Selection diversity over a 2x2 int16 I/Q buffer (8 bytes per sample pair:
  * word0 = chain 0 [I,Q], word1 = chain 1 [I,Q]).  Returns 0 or 1 for the
- * stronger chain; out_pow0/out_pow1 receive the DC-removed power sums. */
+ * cleaner chain, breaking near ties by power. out_pow0/out_pow1 are the
+ * DC-removed power sums independently of the choice. */
 int odji_div_choose(const int16_t *iq, uint32_t npairs,
                     uint64_t *out_pow0, uint64_t *out_pow1);
 
@@ -134,7 +140,13 @@ int odji_pair_stats(const int16_t *iq, uint32_t npairs,
 int  odji_combine_sign(const int16_t *iq, uint32_t npairs, int32_t *out_dot);
 void odji_combine_i16(const int16_t *iq, uint32_t npairs, int sign, int16_t *out_iq);
 
-/* Coherent dual-lane estimate with complex weights and DC removal. */
+/* MRC with guard against incoherent or very unequal lanes. preferred is the
+ * fallback lane (0 or 1), or -1 for automatic selection. Return 2 for MRC,
+ * 0/1 for a single DC-corrected lane, -1 for invalid inputs. In-place OK. */
+int odji_mrc_i16_selected(const int16_t *iq, uint32_t npairs,
+                          int preferred, int16_t *out_iq);
+
+/* Same operation with automatic fallback. */
 void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out_iq);
 
 /* True if the mode captures a two-chain pair (any MIMO/ DIV/COMBINE xx). */

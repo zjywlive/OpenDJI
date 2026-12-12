@@ -7,6 +7,75 @@
 static int fails;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); fails++; } } while (0)
 
+/* A constant-envelope FM-like lane with alternating phase slopes and a
+ * second, stronger, uncorrelated noise lane. No libm or capture required. */
+static void check_diversity(void)
+{
+    enum { N = 16384 };
+    static int16_t pair[4*N], out[2*N];
+    static const int16_t sine[] = {0, 212, 300, 212, 0, -212, -300, -212};
+    uint32_t rng = 0x3176abcd;
+    for (int video = 0; video < 2; video++) {
+        int phase = 0;
+        for (int k = 0; k < N; k++) {
+            phase = (phase + ((k % 983 < 72) ? 6 : (k / 64 & 1) ? 1 : 7)) & 7;
+            pair[4*k+2*video] = sine[phase];
+            pair[4*k+2*video+1] = sine[(phase+2)&7];
+            for (int j = 0; j < 2; j++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                pair[4*k+2*(1-video)+j] = (int16_t)((int)(rng & 2047u) - 1024);
+            }
+        }
+        int good = odji_iq_quality(pair, N, video);
+        int noise = odji_iq_quality(pair, N, 1-video);
+        CHECK(good > noise + 40 && good <= 100 && noise >= 0, "FM quality separates noise");
+        uint64_t powers[2];
+        CHECK(odji_div_choose(pair, N, &powers[0], &powers[1]) == video,
+              "DIV prefers coherent video over stronger noise");
+        CHECK(powers[1-video] > 4u * powers[video], "noise really is stronger");
+        odji_mrc_i16(pair, N, out);
+        int worst = 0;
+        for (int k = 0; k < N; k++) {
+            int error = out[2*k] - pair[4*k+2*video];
+            if (error < 0) error = -error;
+            if (error > worst) worst = error;
+        }
+        CHECK(worst < 20, "MRC does not add the interfering lane");
+        CHECK(odji_mrc_i16_selected(pair, N, -1, pair) == video, "automatic single-lane result");
+        CHECK(memcmp(out, pair, sizeof out) == 0, "in-place fallback");
+    }
+
+    for (int k = 0; k < N; k++) {
+        pair[4*k] = (k&1) ? 1000 : -1000;
+        pair[4*k+1] = (k&2) ? 1000 : -1000;
+        pair[4*k+2] = -pair[4*k+1];
+        pair[4*k+3] = pair[4*k];
+    }
+    CHECK(odji_mrc_i16_selected(pair, N, 1, out) == 2, "coherent quadrature still combines");
+    CHECK(out[0] == -1000 && out[1] == -1000, "no aliasing on long periodic input");
+    for (int k = N/2; k < N; k++) {
+        pair[4*k+2] *= -1;
+        pair[4*k+3] *= -1;
+    }
+    CHECK(odji_mrc_i16_selected(pair, N, 1, out) == 1, "phase flip honors fallback");
+    CHECK(out[0] == 1000 && out[N] == -1000, "phase flip never cancels half the output");
+    for (int k = 0; k < N; k++) {
+        pair[4*k+2] = pair[4*k] / 10;
+        pair[4*k+3] = pair[4*k+1] / 10;
+    }
+    CHECK(odji_mrc_i16_selected(pair, N, -1, out) == 0, "extreme power imbalance");
+    CHECK(odji_iq_quality(pair, 255, 0) == -1 && odji_iq_quality(pair, N, 2) == -1,
+          "quality rejects short windows or invalid lane");
+    CHECK(odji_mrc_i16_selected(pair, N, 2, out) == -1, "reject invalid preference");
+    memset(pair, 0, sizeof pair);
+    CHECK(odji_iq_quality(pair, N, 1) == 0, "silent lane");
+    for (int k = 0; k < N; k++) {
+        pair[4*k] = pair[4*k+1] = k == N-1 ? INT16_MIN : INT16_MAX;
+    }
+    CHECK(odji_div_choose(pair, N, 0, 0) == 0, "full-scale DC-removed power");
+    CHECK(odji_mrc_i16_selected(pair, N, 1, out) == 0, "silent preferred lane");
+}
+
 int main(void)
 {
     CHECK(odji_ant_parse("auto") == ODJI_ANT_AUTO, "parse auto");
@@ -219,6 +288,7 @@ int main(void)
     odji_mrc_i16(cbuf, 4096, cout);
     CHECK(cout[0] == 500 && cout[1] == -500, "MRC fallback when first lane is silent");
 
+    check_diversity();
     if (fails) { printf("analog_routes host test: %d FAIL\n", fails); return 1; }
     printf("analog_routes host test: ALL PASS (%d modes, %d G3 pairs)\n",
            (int)ODJI_ANT_COUNT, g3p);

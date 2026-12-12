@@ -906,8 +906,13 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
             }
             if (d->cur_line > 100) {
                 d->frames_completed++;
+                /* A missing pulse can advance the flywheel. Require observed
+                 * line edges on at least half the lines for live video. */
+                if (d->hsync_count - d->field_start_hsync >= (uint32_t)d->cur_line / 2u)
+                    d->synced_fields++;
                 field_done = 1;
             }
+            d->field_start_hsync = d->hsync_count;
             d->cur_line = 0;
             d->vsync_cooldown = 180;
             /* The second field of an interlaced source starts half a line later, so its
@@ -950,6 +955,7 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
             interpolate_missing(d);
             for (int i = 0; i < CVBS_OUT_H_MAX; i++) d->row_written[i] = 0;
             d->cur_line = 0;
+            d->field_start_hsync = d->hsync_count;
             d->frames_completed++;
             field_done = 1;
         }
@@ -1017,17 +1023,30 @@ int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count)
     return fields;
 }
 
-int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
+static int process_phase(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,
+                         void (*on_field)(void *), void *context)
 {
+    uint32_t synced = d->synced_fields;
     int fields = 0;
     const float sign = d->invert_fm ? -1.0f : 1.0f;
     const float scale = PI_F / 127.0f;
 
     for (uint32_t n = 0; n < count; n++) {
         float df = sign * (float)phase[n] * scale;
-        fields += process_baseband_sample(d, df);
+        if (process_baseband_sample(d, df)) {
+            fields++;
+            if (on_field && d->synced_fields != synced) {
+                synced = d->synced_fields;
+                on_field(context);
+            }
+        }
     }
     return fields;
+}
+
+int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
+{
+    return process_phase(d, phase, count, 0, 0);
 }
 
 /* Shared continuity gate for the push_* wrappers. */
@@ -1054,6 +1073,13 @@ int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t coun
 {
     fm_cvbs_push_gap(d, seq);
     return fm_cvbs_process_phase_i8(d, phase, count);
+}
+
+int fm_cvbs_push_phase_stream(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,
+                              uint32_t seq, void (*on_field)(void *), void *context)
+{
+    fm_cvbs_push_gap(d, seq);
+    return process_phase(d, phase, count, on_field, context);
 }
 
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px)
