@@ -217,13 +217,23 @@ TEST6 AP8 SPLIT 4K BLOCKS ... same_fb=1
 analog_offline ap8/host16 smoke: OK
 ```
 
-Offline decode of any capture:
+[Offline replay](OFFLINE.zh-CN.md) reads bounded sample blocks and exports
+the last synchronized field. Existing outputs are preserved. The terminal
+reports both decoder wraps (`fields`) and synchronized completions (`synced`).
+A capture with no synchronized completion exits without creating a picture.
+The MRC estimator updates on each 1,048,576-pair window.
+
+Use the [receiver report](../tools/receiver-report/README.md) with `--matrix`
+to compare a saved CSV. Each configuration is evaluated independently.
+The `2x2` antenna alias selects MIMO. Invalid numeric suffixes are rejected.
+
+Example for each capture format
 
 ```sh
-./sdr/analog_offline host16 capture_5805MHz.iq out.ppm
-./sdr/analog_offline host16 pal_iq16.bin out.ppm 15360000 0   # PAL from ODJI_DUMP_PAL_IQ16
-./sdr/analog_offline host8  capture.iq8 out.ppm 7680000
-./sdr/analog_offline ap8    capture.s8  out.ppm 15360000
+./sdr/analog_offline host16 capture_5805MHz.iq ntsc.ppm
+./sdr/analog_offline host16 pal_iq16.bin pal.ppm 15360000 0   # PAL from ODJI_DUMP_PAL_IQ16
+./sdr/analog_offline host8  capture.iq8 host8.ppm 7680000
+./sdr/analog_offline ap8    capture.s8  ap8.ppm 15360000
 ```
 
 ---

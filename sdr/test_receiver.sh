@@ -14,9 +14,12 @@ cc_test routes analog_routes.c test_analog_routes.c
 cc_test policy test_receiver_policy.c
 cc_test video_state test_video_state.c
 cc_test fm_s8 test_fm_s8_ap.c
+cc_test math test_fast_math.c
 sh run_quality.sh > "$tmp/quality.csv"
 "${CC:-cc}" -O3 -Wall -Wextra -DODJI_FM_CVBS_TEST fm_cvbs_demod.c test_fm_cvbs.c -lm -o "$tmp/cvbs"
-ODJI_DUMP_IQ16="$tmp/ntsc.iq" ODJI_DUMP_PHASE="$tmp/ntsc.s8" "$tmp/cvbs"
+ODJI_DUMP_IQ16="$tmp/ntsc.iq" ODJI_DUMP_PAL_IQ16="$tmp/pal.iq" ODJI_DUMP_PHASE="$tmp/ntsc.s8" "$tmp/cvbs"
+"${CC:-cc}" -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o "$tmp/offline"
+python3 -B test_offline.py "$tmp/offline" "$tmp/ntsc.iq" "$tmp/ntsc.s8" "$tmp/pal.iq"
 "${CC:-cc}" -O2 -Wall -Wextra test_rx_pipeline.c fm_cvbs_demod.c analog_routes.c -lm -o "$tmp/pipeline"
 mkdir "$tmp/status"
 "$tmp/pipeline" "$tmp/ntsc.iq" "$tmp/status" < "$tmp/ntsc.s8"
@@ -76,6 +79,8 @@ chmod +x "$tmp/status-stub"
 ADB="$tmp/status-stub" ODJI_DIR=/tmp/odji ODJI_ANTS=mrc ODJI_ROUTES=host16 \
   ODJI_MATCH_TRIES=1 ODJI_SECS=0 ODJI_MATRIX_OUT="$tmp/matrix.csv" \
   bash analog_matrix.sh >/dev/null
+python3 -B ../tools/receiver-report/receiver_report.py --matrix "$tmp/matrix.csv" -o "$tmp/matrix.html"
+grep -q '有同步 · 画布停更' "$tmp/matrix.html"
 python3 -B - "$tmp/matrix.csv" <<'PY'
 import csv
 import sys

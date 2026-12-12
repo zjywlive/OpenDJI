@@ -1,5 +1,6 @@
-"""Build a local HTML report from OpenDJI analog.status snapshots."""
+"""Build a local HTML report from OpenDJI analog.status snapshots or a matrix CSV."""
 import argparse
+import csv
 from collections import Counter
 from html import escape
 from pathlib import Path
@@ -20,13 +21,20 @@ DASH = "—"
 
 
 def parse(text):
-    data = {}
+    fields = []
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         key, sep, value = line.strip().partition("=")
         if not sep or not key:
             raise ValueError(f"第 {n} 行应为 key=value")
+        fields.append((key, value))
+    return parse_metrics(fields)
+
+
+def parse_metrics(fields):
+    data = {}
+    for key, value in fields:
         if key not in LIMITS:
             continue
         if key in data:
@@ -220,25 +228,97 @@ def render(samples, source):
 """
 
 
+def matrix_measurement(row):
+    requested = row["route"], row["antenna"]
+    reported = row.get("route_status"), row.get("ant_mode")
+    if not all(v.strip() for v in requested):
+        return "无效", "缺请求配置", {}
+    if not all(v and v.strip() for v in reported):
+        return "无法确认", "缺回报配置", {}
+    if reported != requested or row.get("match") == "no":
+        return "错配", "配置或 match 不符", {}
+    if row.get("match") != "yes":
+        return "无法确认", "缺有效 match", {}
+    if not any(row.get(k) for k in ("video_live", "video_age_ms")) or not row.get("canvas_age_ms"):
+        return "无法确认", "缺同步依据或画布龄", {}
+    try:
+        data = parse_metrics((k, v) for k, v in row.items() if v)
+    except ValueError as error:
+        return "无效", str(error), {}
+    return "有效", STATES[state(data)], data
+
+
+def render_matrix(path):
+    counts = Counter()
+    records = []
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file, strict=True)
+        keys = reader.fieldnames or []
+        if not {"route", "antenna"} <= set(keys) or len(set(keys)) != len(keys) or any(not k.strip() for k in keys):
+            raise ValueError("CSV 表头须包含 route、antenna，列名不得空白或重复")
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"CSV 第 {reader.line_num} 行列数与表头不符")
+            category, reason, d = matrix_measurement(row)
+            counts[category] += 1
+            counts["停更"] += state(d) == 4
+            counts["同步"] += d.get("video_live") == 1
+            status = f'<span class="s{state(d)}">{category} · {escape(reason)}</span>'
+            cells = [escape(row.get(k) or DASH) for k in ("route", "antenna")]
+            cells.extend([reader.line_num, status])
+            cells.extend(escape(row.get(k) or DASH) for k in ("route_status", "ant_mode", "latency"))
+            cells.extend(d[k] if d.get(k, -1) >= 0 else DASH
+                         for k in ("canvas_hz", "field_hz", "video_age_ms", "canvas_age_ms"))
+            records.append((row["route"], row["antenna"], reader.line_num,
+                            "<tr>" + "".join(f"<td>{v}</td>" for v in cells) + "</tr>"))
+    if not records:
+        raise ValueError("CSV 没有试验记录")
+    rows = "".join(item[-1] for item in sorted(records))
+    if not counts["有效"]:
+        counts["同步"] = counts["停更"] = DASH
+    cards = "".join(f"<article>{label}<b>{counts[label]}</b><small>行</small></article>"
+                    for label in ("有效", "同步", "停更", "无法确认", "错配", "无效"))
+    titles = ("请求路由", "请求天线", "CSV 行", "判定", "回报路由", "回报天线", "延迟模式",
+              "画布 Hz", "场 / 秒", "场龄 ms", "画布龄 ms")
+    heads = "".join(f'<th scope="col">{t}</th>' for t in titles)
+    return f"""<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenDJI · 接收试验对比</title><style>{STYLE}</style>
+<main><header><small>OpenDJI　/　ANALOG RX</small><h1>接收试验对比</h1>
+<mark>{escape(path.name)}</mark>　共 {len(records)} 行 · 按请求路由和天线排列</header>
+<section>{cards}</section>
+<p>同步仅统计有效行，停更为其中仍有同步、画布龄达到 {STALE_MS} 毫秒的行。每行是独立观测，不跨行推断事件或排名。</p>
+<h2>逐行观测</h2>
+<div class="box" tabindex="0"><table><thead><tr>{heads}</tr></thead><tbody>{rows}</tbody></table></div>
+<footer><h2>判定依据</h2>
+<p>有效行要求回报配置与请求一致、match=yes、同步状态和画布龄可判定。缺少依据、配置错配或读数无效的行不展示速率和龄值。</p>
+<p>场龄和画布龄分别从最近同步场和画布发布算起。横线表示缺失、尚未观测或未纳入。速率来自各自的统计窗口，不能代替龄值。延迟模式不能证明端到端延迟。</p>
+</footer></main></html>
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--demo", action="store_true", help="使用内置合成快照")
     inputs.add_argument("--input", type=Path, help="单个快照或包含 *.status 的目录")
+    inputs.add_argument("--matrix", type=Path, help="已保存的 analog_matrix.sh CSV")
     parser.add_argument("--order", choices=("name", "mtime"), default="name")
     parser.add_argument("-o", "--output", type=Path, required=True, help="新建 HTML 文件")
     args = parser.parse_args()
     try:
-        if args.demo:
-            samples, label = demo(), "合成示例 · 非设备实测"
+        if args.matrix:
+            report = render_matrix(args.matrix)
+        elif args.demo:
+            report = render(demo(), "合成示例 · 非设备实测")
         else:
             samples = read_samples(args.input, args.order)
             order = "文件名" if args.order == "name" else "修改时间"
             label = f"本地快照 · 按{order}升序" if args.input.is_dir() else "本地快照 · 单文件"
-        report = render(samples, label)
+            report = render(samples, label)
         with args.output.open("x", encoding="utf-8") as file:
             file.write(report)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, csv.Error) as error:
         parser.error(str(error))
 
 

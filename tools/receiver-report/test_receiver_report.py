@@ -113,5 +113,65 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(out.read_text(encoding="utf-8"), "原有文件")
 
 
+class MatrixTests(unittest.TestCase):
+    def test_measurements(self):
+        base = dict(route="raw", antenna="auto", route_status="raw", ant_mode="auto",
+                    match="yes", video_live="1", canvas_age_ms="249", canvas_hz="0")
+        for edits, expected in [
+                ({}, "画布新鲜"), ({"canvas_age_ms": "-1"}, "待首帧"),
+                ({"canvas_age_ms": "250"}, "画布停更"),
+                ({"video_live": "", "video_age_ms": "250"}, "失同步"),
+                ({"match": "no"}, "错配"), ({"route_status": "host16"}, "错配"),
+                ({"ant_mode": "mimo"}, "错配"), ({"ant_mode": "", "match": "no"}, "无法确认"),
+                ({"match": ""}, "无法确认"), ({"canvas_age_ms": ""}, "无法确认"),
+                ({"video_live": "", "field_hz": "50"}, "无法确认"),
+                ({"video_age_ms": "250"}, "无效"), ({"canvas_hz": "4.3"}, "无效"),
+                ({"quality1": "101"}, "无效"), ({"canvas_age_ms": "1\nvideo_live=1"}, "无效")]:
+            with self.subTest(edits=edits):
+                category, reason, data = report.matrix_measurement(dict(base, **edits))
+                self.assertIn(expected, category + reason)
+                self.assertEqual(bool(data), category == "有效")
+
+    def test_matrix_cli(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "<matrix>.csv"
+            out = path.with_suffix(".html")
+            path.write_text(
+                "route,antenna,route_status,ant_mode,ant_mask,ant_word,signal_db,frames,hsync,cvbs,"
+                "ant_scan,match,latency,video_live,field_hz,canvas_hz,max_gap_ms,rx_lane,quality0,"
+                "quality1,ant_switches,video_age_ms,canvas_age_ms\n"
+                "raw,mrc,raw,mrc,,,,,,,,yes,normal,1,50,48,26,2,89,78,3,8,270\n"
+                "raw,mrc,raw,mrc,,,,,,,,yes,low,0,20,18,400,2,0,0,0,300,400\n"
+                "host16,<script>,raw,mrc,,,,,,,,yes,low,1,111,999,26,2,89,78,3,8,3\n",
+                encoding="utf-8-sig")
+            command = [sys.executable, "-B", report.__file__, "--matrix", str(path), "-o", str(out)]
+            subprocess.run(command, check=True)
+            html = out.read_text(encoding="utf-8")
+            for text in ("有效<b>2", "同步<b>1", "停更<b>1", "错配<b>1", "&lt;matrix&gt;",
+                         "&lt;script&gt;", "<td>48</td><td>50</td>", "有同步 · 画布停更"):
+                self.assertIn(text, html)
+            for text in ("<script>", "999", "111", "掉线", "恢复", "计数回退"):
+                self.assertNotIn(text, html)
+            self.assertLess(html.index("host16"), html.index("<td>raw</td><td>mrc</td><td>2"))
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_legacy_and_structure(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "matrix.csv"
+            path.write_text("route,antenna,route_status,ant_mode,match,frames,signal_db\n"
+                            "raw,mrc,raw,mrc,yes,9876,4567\n", encoding="utf-8")
+            html = report.render_matrix(path)
+            self.assertIn("无法确认<b>1", html)
+            self.assertIn("停更<b>—</b>", html)
+            self.assertIn("同步<b>—</b>", html)
+            self.assertNotIn("9876", html)
+            self.assertNotIn("4567", html)
+            for text in ("", "route,antenna\n", "route,antenna,route\na,b,c",
+                         "route,antenna\na", "route,antenna\na,b,c", "route,match\na,yes"):
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    path.write_text(text, encoding="utf-8")
+                    report.render_matrix(path)
+
+
 if __name__ == "__main__":
     unittest.main()
