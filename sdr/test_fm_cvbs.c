@@ -473,21 +473,25 @@ static void count_field(void *arg)
 }
 
 /* Test 22: resume at different phases after losing a field boundary.
- * Both interlaced fixtures use 15.36 MSPS. The third field is the first
- * complete one in every trial. Measure positions in delivered I/Q pairs. */
+ * The third field is the first complete one at both rates.
+ * Measure positions in delivered I/Q pairs. */
 static int check_resume_phases(const int16_t *iq, uint32_t count,
-                               const uint32_t *ref, cvbs_std_t std)
+                               const uint32_t *ref, cvbs_std_t std, uint32_t rate)
 {
     const int pal = std == CVBS_STD_PAL;
-    const uint32_t field = pal ? 307200u : 256256u; /* 312.5 or 262.5 lines */
-    const uint32_t prefix = 15360u * 4u;
-    const uint32_t margin = 512u; /* first broad pulse, before active video */
+    const int height = pal ? 288 : 240;
+    const int lines = pal ? 312 : 262; /* allow the extra half-line edge */
+    /* Both rates have integral samples per field (50 or 60000/1001 Hz). */
+    const uint32_t field = pal ? rate / 50u : rate / 60000u * 1001u;
+    const uint32_t prefix = rate / 250u; /* 4 ms */
+    const uint32_t margin = rate / 30000u; /* first broad pulse, before active video */
+    const uint32_t tolerance = rate / 120000u; /* 128 samples at 15.36 MSPS */
     /* Start after the broad pulses, in active video, or just at V-sync. */
-    const uint32_t phases[] = {4096u, field / 4, field / 2, 3 * field / 4, field - 1, field};
+    const uint32_t phases[] = {8 * margin, field / 4, field / 2, 3 * field / 4, field - 1, field};
     const char *name = pal ? "PAL" : "NTSC";
     static fm_cvbs_demod_t d;
-    if (count < 3 * field + margin) {
-        fprintf(stderr, "FAIL TEST22 %s short fixture\n", name);
+    if (!iq || count < 3 * field + margin) {
+        fprintf(stderr, "FAIL TEST22 %s rate=%u short fixture\n", name, rate);
         return 1;
     }
     int failures = 0;
@@ -496,7 +500,7 @@ static int check_resume_phases(const int16_t *iq, uint32_t count,
             uint32_t start = field + phases[i];
             uint32_t tail = 2 * field - start;
             unsigned callbacks = 0;
-            fm_cvbs_init(&d, 15360000u, 1);
+            fm_cvbs_init(&d, rate, rate == 15360000u);
             fm_cvbs_set_std(&d, std);
             d.on_synced_field = count_field;
             d.field_context = &callbacks;
@@ -506,17 +510,21 @@ static int check_resume_phases(const int16_t *iq, uint32_t count,
             uint64_t first = d.last_vsync_pos;
             unsigned early = callbacks;
             int complete = fm_cvbs_push_i16(&d, iq + 2 * (3 * field), margin, 4);
-            double psnr = compute_luma_psnr_h(ref, d.fb, pal ? 288 : 240);
-            printf("TEST22 %s %s phase=%u early=%u synced=%u resume_samples=%llu psnr=%.2f dB\n",
+            double psnr = compute_luma_psnr_h(ref, d.fb, height);
+            printf("TEST22 %s %s phase=%u early=%u synced=%u resume_samples=%llu"
+                   " psnr=%.2f dB rate=%u height=%d lines=%d callbacks=%u\n",
                    name, known ? "known" : "unknown", phases[i], early, d.synced_fields,
-                   (unsigned long long)(d.last_vsync_pos - prefix), psnr);
+                   (unsigned long long)(d.last_vsync_pos - prefix), psnr, rate, d.out_h,
+                   d.lines_last_field, callbacks);
             if (partial || early || complete != 1 || callbacks != 1 || d.synced_fields != 1 ||
+                d.frames_completed != 1 || d.detected_std != std || d.out_h != height ||
+                d.lines_last_field < lines || d.lines_last_field > lines + 1 ||
                 d.relock_row_offset || d.gap_missing_samples ||
                 first < prefix + tail || first >= prefix + tail + margin ||
                 d.last_vsync_pos < prefix + tail + field ||
-                d.vsync_gap_samples < field - 128 || d.vsync_gap_samples > field + 128 ||
+                d.vsync_gap_samples < field - tolerance || d.vsync_gap_samples > field + tolerance ||
                 d.sample_pos != prefix + tail + field + margin || psnr < 20.0) {
-                fprintf(stderr, "FAIL TEST22 %s known=%d phase=%u\n", name, known, phases[i]);
+                fprintf(stderr, "FAIL TEST22 %s rate=%u known=%d phase=%u\n", name, rate, known, phases[i]);
                 failures++;
             }
         }
@@ -849,7 +857,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST9\n");
             failures++;
         }
-        failures += check_resume_phases(iq, nsamp, ref_img, CVBS_STD_NTSC);
+        failures += check_resume_phases(iq, nsamp, ref_img, CVBS_STD_NTSC, 15360000u);
         free(iq);
     }
 
@@ -1287,7 +1295,18 @@ int main(int argc, char **argv)
                 failures++;
             }
         }
-        failures += check_resume_phases(iq, nsamp, ref_gap, CVBS_STD_PAL);
+        failures += check_resume_phases(iq, nsamp, ref_gap, CVBS_STD_PAL, 15360000u);
+        free(iq);
+
+        /* Repeat at the BW3 luma rate with TEST3's narrower deviation.
+         * Generate these last to preserve the earlier seeded noise vectors. */
+        iq = synthesize_ntsc_fm_iq_opt(ref_img, 7680000u, 4, 22.0f, 90000.0f,
+                                       2500000.0f, 1, 1.0f, 1, &nsamp);
+        failures += check_resume_phases(iq, nsamp, ref_img, CVBS_STD_NTSC, 7680000u);
+        free(iq);
+        iq = synthesize_pal_fm_iq(ref_gap, 7680000u, 4, 22.0f, 90000.0f,
+                                  2500000.0f, 1, &nsamp);
+        failures += check_resume_phases(iq, nsamp, ref_gap, CVBS_STD_PAL, 7680000u);
         free(iq);
     }
 
