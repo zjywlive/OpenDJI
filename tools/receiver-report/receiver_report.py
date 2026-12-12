@@ -11,11 +11,12 @@ STALE_MS = 250
 UINT = (0, 2**32 - 1)
 LIMITS = dict.fromkeys(("uptime_s", "canvas_hz", "field_hz", "synced_fields",
                         "video_published", "ant_switches"), UINT)
-LIMITS.update(video_live=(0, 1), video_sticky=(0, 1), video_age_ms=(-1, 2**31 - 1),
+LIMITS.update(capture_ms=UINT, source_issue=(1, 3), video_live=(0, 1), video_sticky=(0, 1), video_age_ms=(-1, 2**31 - 1),
               canvas_age_ms=(-1, 2**31 - 1), max_gap_ms=(0, 2**31 - 1),
               quality0=(-1, 100), quality1=(-1, 100), rx_lane=(-1, 2))
 STATES = ("有同步 · 画布未知", "失同步 · 有历史画布", "无同步数据", "信息不足",
           "有同步 · 画布停更", "有同步 · 待首帧", "有同步 · 画布新鲜", "失同步 · 画布未知")
+ISSUES = {1: "状态文件缺失", 2: "读数无效或文件不可读", 3: "状态文件停更"}
 COUNTERS = ("uptime_s", "synced_fields", "video_published", "ant_switches")
 DASH = "—"
 
@@ -43,7 +44,11 @@ def parse_metrics(fields):
         if not re.fullmatch(r"-?[0-9]{1,10}", value) or not lo <= int(value) <= hi:
             raise ValueError(f"{key} 应为 {lo} 到 {hi} 的整数")
         data[key] = int(value)
-    if not data.keys() - {"uptime_s"}:
+    if "source_issue" in data:
+        if data.keys() != {"capture_ms", "source_issue"}:
+            raise ValueError("状态源标记必须独立记录采样时间和原因")
+        return data
+    if not data.keys() - {"uptime_s", "capture_ms"}:
         raise ValueError("没有可识别的接收指标，请检查快照版本")
     age = data.get("video_age_ms")
     if age is not None:
@@ -101,6 +106,18 @@ def events(samples):
     seen_sync = False
     prev = {}
     for name, data in samples:
+        if "source_issue" in data:
+            if prev.get("source_issue") != data["source_issue"]:
+                kind = "中断原因变化" if "source_issue" in prev else "状态源中断"
+                yield name, kind, ISSUES[data["source_issue"]]
+            prev = data
+            continue
+        if "source_issue" in prev:
+            yield name, "状态源恢复", "重新读到有效状态"
+            prev = {}
+            # The producer may have restarted while unobservable. Only
+            # fresh evidence can establish prior lock in the new interval.
+            seen_sync = False
         reset = any(data[k] < counters[k] for k in COUNTERS if k in counters and k in data)
         if ((prev.get("video_age_ms", -1) >= 0 and data.get("video_age_ms") == -1)
                 or (prev.get("video_sticky") == 1 and data.get("video_sticky") == 0)):
@@ -164,13 +181,47 @@ meter{width:42px;margin-right:6px;vertical-align:middle}p{margin:6px 0}footer{ma
 """
 
 
+def timeline(samples):
+    times = [d.get("capture_ms") for _, d in samples]
+    if not times or None in times or any(a >= b for a, b in zip(times, times[1:])):
+        return ""
+    last = max(times[-1], 1)
+    # Each mark represents an observation only. Never interpolate missing data.
+    lanes = ("同步且画布新鲜", "同步但画布异常", "失同步或信息不足", "状态源异常")
+    colors = ("#077b6b", "#ae570c", "#596986", "#a52442")
+    marks = []
+    for name, d in samples:
+        s = state(d)
+        lane = 3 if "source_issue" in d else 0 if s == 6 else 1 if s in (4, 5) else 2
+        label = ISSUES[d["source_issue"]] if "source_issue" in d else STATES[s]
+        stamp = d["capture_ms"] / 1000
+        x = 10 + 980 * d["capture_ms"] / last
+        marks.append(f'<rect x="{x:.2f}" y="{lane * 30 + 5}" width="5" height="19" rx="2" fill="{colors[lane]}">'
+                     f'<title>{stamp:.3f} s · {label} · {escape(name)}</title></rect>')
+    labels = "".join(f'<div style="color:{c}">{label}</div>' for label, c in zip(lanes, colors))
+    return f"""<h2>采样时间线</h2>
+<p>横轴为采样开始后的秒数。仅标记变化，空白处没有新增记录。鼠标停留可查看时间。</p>
+<div class="box" style="padding:14px"><div style="display:grid;grid-template-columns:120px 1fr">
+<div style="line-height:30px;font-size:13px">{labels}</div>
+<svg role="img" aria-label="接收状态变化" viewBox="0 0 1000 120" preserveAspectRatio="none"
+ width="100%" height="120" style="background:repeating-linear-gradient(#f5f8fa 0 29px,#dbe3e7 29px 30px)">
+{''.join(marks)}</svg></div><div style="display:flex;justify-content:space-between;margin-left:120px">
+<small>0 s</small><small>{times[-1]/1000:.3f} s</small></div></div>"""
+
+
 def render(samples, source):
-    live = sum(d.get("video_live") == 1 for _, d in samples)
-    missing = sum("canvas_age_ms" not in d for _, d in samples)
-    stalled = sum(state(d) == 4 for _, d in samples)
-    changes = list(events(samples))
+    def stamp(name, data):
+        if "capture_ms" in data:
+            return f'{data["capture_ms"]/1000:.3f} s<br><small>{escape(name)}</small>'
+        return escape(name)
+
+    valid = [d for _, d in samples if "source_issue" not in d]
+    live = sum(d.get("video_live") == 1 for d in valid)
+    missing = sum("canvas_age_ms" not in d for d in valid)
+    stalled = sum(state(d) == 4 for d in valid)
+    changes = list(events((stamp(name, d), d) for name, d in samples))
     counts = Counter(kind for _, kind, _ in changes)
-    event_rows = "".join(f"<tr><td>{escape(name)}</td><td>{kind}</td><td>{detail}</td></tr>"
+    event_rows = "".join(f"<tr><td>{name}</td><td>{kind}</td><td>{detail}</td></tr>"
                          for name, kind, detail in changes)
     event_table = ('<div class="box" tabindex="0"><table><thead><tr><th>观测快照</th>'
                    f'<th>事件</th><th>说明</th></tr></thead><tbody>{event_rows}</tbody></table></div>'
@@ -189,18 +240,19 @@ def render(samples, source):
     cards = [("画布更新中位数", midpoint("canvas_hz"), "Hz"),
              ("同步场中位数", midpoint("field_hz"), "场 / 秒"),
              ("最长画布间隔", gap, "毫秒 · 会话记录"),
-             ("有同步但画布停更", stalled if missing < len(samples) else DASH, "份快照"),
-             ("掉线 / 同步恢复", f'{counts["掉线"]} / {counts["同步恢复"]}', "次观测变化"),
-             ("天线切换", samples[-1][1].get("ant_switches", DASH), "末份会话累计次数")]
+             ("有同步但画布停更", stalled if missing < len(valid) else DASH, "份快照"),
+             ("掉线 / 同步恢复", f'{counts["掉线"]} / {counts["同步恢复"]}' if valid else DASH, "次观测变化"),
+             ("天线切换", valid[-1].get("ant_switches", DASH) if valid else DASH, "末份会话累计次数")]
     summary = "".join(f"<article>{label}<b>{v}</b><small>{unit}</small></article>"
                       for label, v, unit in cards)
     rows = []
     for name, d in samples:
         s = state(d)
+        label = ISSUES[d["source_issue"]] if "source_issue" in d else STATES[s]
         lane = {0: "0", 1: "1", 2: "合并"}.get(d.get("rx_lane"), DASH)
         age = d.get("video_age_ms", -1)
         canvas = d.get("canvas_age_ms", -1)
-        cells = [escape(name), d.get("uptime_s", DASH), f'<span class="s{s}">{STATES[s]}</span>',
+        cells = [stamp(name, d), d.get("uptime_s", DASH), f'<span class="s{s}">{label}</span>',
                  d.get("canvas_hz", DASH), d.get("field_hz", DASH), age if age >= 0 else DASH,
                  canvas if canvas >= 0 else DASH, score(d.get("quality0", -1)),
                  score(d.get("quality1", -1)), lane,
@@ -214,10 +266,11 @@ def render(samples, source):
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenDJI · 接收质量报告</title><style>{STYLE}</style>
 <main><header><small>OpenDJI　/　ANALOG RX</small><h1>接收质量报告</h1>
-<mark>{escape(source)}</mark>　{len(samples)} 份快照 · 有同步 {live} 份 · 缺画布龄 {missing} 份</header>
+<mark>{escape(source)}</mark>　{len(valid)} 份快照 · 有同步 {live} 份 · 缺画布龄 {missing} 份 · 状态源异常标记 {len(samples) - len(valid)} 条</header>
 <section>{summary}</section>
+{timeline(samples)}
 <h2>观测事件</h2>
-<p>仅比较相邻快照。首份快照不计事件，计数回退时分段。快照间隔无法代表停顿时长。</p>
+<p>仅比较相邻有效读数。计数回退时分段，状态文件缺失或停更不视为信号丢失。快照间隔无法代表停顿时长。</p>
 {event_table}
 <h2>逐份记录</h2>
 <div class="box" tabindex="0"><table><thead><tr>{heads}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>
