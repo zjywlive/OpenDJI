@@ -29,4 +29,4 @@ python3 tools/g3_mirror.py --selftest
 python3 tools/video_latency.py result.html full:camera.mp4
 ```
 
-镜像预览提供本机浏览器、OBS 视频流、截图和 H.264 录制。分析工具使用 NumPy、FFmpeg 和 ffprobe，配合 `tools/latency_flash.html` 生成的明暗切换画面及慢动作拍摄片段，得到 HTML 和 JSON。闪烁测试页只应在适合观看闪光的环境下手动使用。合成样本只验证算法，实际延迟需用实机拍摄。
+镜像预览提供本机浏览器、OBS 视频流、截图和 H.264 录制。[延迟分析](tools/LATENCY.zh-CN.md)使用 NumPy、FFmpeg 和 ffprobe，配合 `tools/latency_flash.html` 生成的明暗切换画面及慢动作拍摄片段，得到 HTML 和 JSON。闪烁测试页只应在适合观看闪光的环境下手动使用。合成样本只验证算法，实际延迟需用实机拍摄。

@@ -4,7 +4,7 @@ CFLAGS ?= -O3 -Wall -Wextra
 OUT ?= build
 CVBS = sdr/cvbs/cvbs.c sdr/cvbs/cvbs_line.c sdr/cvbs/cvbs_field.c sdr/cvbs/cvbs_sync.c
 HEADERS = $(wildcard sdr/cvbs/*.h sdr/cvbs/*.inc)
-.PHONY: all test test-mirror
+.PHONY: all test test-mirror test-latency
 all: $(OUT)/video $(OUT)/cvbs_replay
 $(OUT):
 	mkdir -p "$@"
@@ -26,3 +26,5 @@ test: all $(OUT)/test_cvbs $(OUT)/test_dvr $(OUT)/bench_field
 test-mirror:
 	python3 -B tools/test_mirror.py
 	python3 -B tools/g3_mirror.py --selftest
+test-latency:
+	python3 -B tools/test_latency.py
