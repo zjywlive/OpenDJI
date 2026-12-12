@@ -2,7 +2,26 @@
 
 本地版本从 zjywlive/OpenDJI 的 main（`d796a45a8c`）起步。2026 年 12 月 12 日核对了 65 个可访问的 GitHub 仓库、86 个分支、35 个不同的分支头。xxxavailabe/OpenDJI 返回 404，未推断它的最新状态。Codeberg 和 GitHub 上的 AnalG3N 提交一致。多条历史没有共同祖先，按功能和文件移植，保留原有模式和分支历史。
 
-## 功能范围
+## 本轮可用功能
+
+| 方向 | 改动与验证入口 |
+|---|---|
+| 硬件接口与显示 | USB 连续空读会退出。探测传输中断走重连，已收完的短包沿用原通道并清空选路投票。[居中显示](../mods/mods/sdr-view/README.md)能识别画布替换、截断和双文件切换 |
+| SDR 接收 | [接收策略](../sdr/README.md#field-timing-and-video-status)支持 AP8 分块发布，AUTO 在 600 毫秒无同步场后轮换通道。DIV 优先参考调制质量，MRC 在两路不相干或强度悬殊时退回单路 |
+| 视频处理 | 以实际垂直同步和行同步判断有效场。修正 PAL 分块测试中 I/Q 偏移和末段遗漏。[独立解码器](../extras/analg3n/README.md)覆盖四种去隔行模式、彩色和时域降噪 |
+| 性能 | BOB 缩放分别优化宽屏和 4∶3 路径，逐字节对照 32 帧。[BBD1 回放](../extras/analg3n/REPLAY.zh-CN.md)分块读取，支持三线程和跨块间断标记 |
+| 应用层 | [ANALOG → SIGNAL → AP8 LATENCY](../mods/mods/analog-menu/README.md)保存 NORMAL 或 LOW。STATS 区分同步场、画布发布和停留画面。[离线报告](../tools/receiver-report/README.md)汇总已保存的状态快照 |
+| 录像与镜像 | [AVI](../extras/analg3n/DVR.zh-CN.md)等到首帧有效才创建文件。[本机 MJPEG 和 MP4](../extras/analg3n/tools/MIRROR.zh-CN.md)支持 OBS 浏览器源，停更一秒显示无信号。录像默认无音频，指定音频但缺轨时会保留暂存视频并报错 |
+| 工程维护 | [CI](../.github/workflows/test.yml)复用主机回归入口，增加分集、矩阵 CSV、回放、灾备和离线报告检查。可选镜像测试另行运行 |
+| 备份与恢复 | [灾备工具](../tools/backup-audit/README.md)先校验外部摘要和内部清单，再按需向全新目录恢复并读回复核。[15 个来源的登记表](../tools/backup-audit/scope-2026-12-12.json)包含 6 个待归档来源 |
+
+### 怎样读测试结果
+
+- AP8 默认 NORMAL，每次完整响应最多发布一次。LOW 在 15.36 和 7.68 MSPS 下分别按 128 和 64 KiB 处理，每块约含 8.53 毫秒样本。合成 NTSC 响应共 767,303 字节，LOW 首次在读取 262,144 字节后发布，共两次。NORMAL 共一次。真实链路还有设备缓冲、USB 和显示延迟。
+- 运行 `sh sdr/run_quality.sh` 可复现 24 个合成场景。清晰信号与约四倍功率的白噪声交换通道时，DIV 和 MRC 回退均选对 210/210 个窗口。两路固定 90° 相差时合并 105/105 个窗口，窗口中途反相时回退 105/105 个。短窗质量是相位变化的相关性估计，其他调制或相关干扰仍可能误导选路。
+- TEST20 的连续 PAL 分成 200 个 4 毫秒窗口后，完成场数与整段解码一致，均为 39，最终像素完全相同。每取 4 毫秒再跳过 57 毫秒的另一个压力场景，两种策略均为 0 个完整场，当前仍无法恢复连续画面。
+
+## 上游整合范围
 
 | 来源 | 已接入 | 验证边界 |
 |---|---|---|
@@ -13,7 +32,7 @@
 | AnalG3N `a6c86166d2` | [独立解码、去隔行、MJPEG 录像、镜像与延迟工具](../extras/analg3n/README.md) | 通过 OSDR 画布交换视频。未合并其安装包、固件补丁、持久服务、完整设备端 UI、SD 卡菜单录像或屏幕刷新率控制 |
 | 其他分支 | nomfpv 的 ELF 校验已在基线中。部分旧分支仅有说明、计划或已有功能 | 未将研究记录、未完成的设备移植计划或历史变体当作已验证的新增功能 |
 
-两路接收增加独立的 MRC 选项，保留原有 COMBINE 及其编号。HOST16 和 HOST16RAW 使用共同时间窗口估计两路相位和相对幅度，并按相近噪声功率的假设加权。此处为独立实现。HOST8 和 AP8 仍从双路中选择信号较强的一路。原始样本不连续时，旧解码器的 TEST20 画质观察项仍偏低，不能从测试套件通过推断画面连续。
+两路接收增加独立的 MRC 选项，保留原有 COMBINE 及其编号。HOST16 和 HOST16RAW 使用共同时间窗口估计两路相位和相对幅度，并按相近噪声功率的假设加权。此处为独立实现。HOST8 和 AP8 通过短窗口探测选取一路，这两条路径上的 COMBINE 和 MRC 也执行单路选择。
 
 默认显示为居中 2 倍。现有界面使用同一状态目录时，`video-on` 让居中显示暂停，由菜单模块负责 3 倍全屏。启用 `menu-bridge-on` 后，守护进程让出菜单命令文件，由加载器主进程单独分发。外部主机轮询器应停用，避免多个消费者竞争。两项默认均关闭。
 
@@ -25,9 +44,11 @@ M7 定点前端和 USB 队列模型只纳入计算模块和主机测试。没有
 
 ```sh
 sh sdr/test_receiver.sh
+python3 -B -m unittest discover -s tools/receiver-report
+python3 -B -m unittest discover -s tools/backup-audit
 python3 -B -m unittest discover -s tools/safe-restore -p 'test_*.py'
 python3 -B tools/safe-restore/safe_restore.py selftest
 make -C extras/analg3n test
 ```
 
-完整菜单的 `make -C mods check-host` 需要 Linux 输入头文件。macOS 可运行上述主机用例。交叉编译的 AArch64 目标文件仅证明编译通过，尚未验证完整 Android NDK 链接、安装、眼镜运行、设备写回、端到端时延及图像质量。
+完整菜单的 `make -C mods check-host` 需要 Linux 输入头文件。macOS 可运行上述主机用例。接收守护进程的普通版和性能统计版通过 AArch64 静态链接。未验证完整 Android NDK 构建、安装、眼镜运行、设备写回、端到端时延及实机图像质量。装有 Pillow 和 FFmpeg 时可另运行 `make -C extras/analg3n test-mirror`。

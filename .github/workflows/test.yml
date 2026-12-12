@@ -15,22 +15,22 @@ jobs:
           python-version: "3.12"
       - name: mod control-plane tests
         run: python3 -m unittest discover -s mods/tests -p 'test_odji_ctl.py' -v
-      - name: sdr host tests
-        run: |
-          cd sdr
-          gcc -O2 -Wall analog_routes.c test_analog_routes.c -o /tmp/t_ar && /tmp/t_ar
-          gcc -O2 -Wall test_video_state.c -o /tmp/t_vs && /tmp/t_vs
-          gcc -O2 -Wall test_fm_s8_ap.c -lm -o /tmp/t_fm && /tmp/t_fm
-          gcc -O3 -Wall -Wextra -DODJI_FM_CVBS_TEST fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/t_cvbs && /tmp/t_cvbs
+      - name: mod ELF validation
+        run: python3 -m unittest discover -s mods/host -p 'test_elf_validate.py' -v
       - name: application tests
         run: |
           python3 -m unittest discover -s apps/ant-heatmap -p 'test_*.py' -v
           python3 -m unittest discover -s apps/ant-compass -p 'test_*.py' -v
           python3 -m unittest discover -s apps/rf-motion -p 'test_*.py' -v
           python3 -m unittest discover -s apps/blackbox-viewer -p 'test_*.py' -v
-      - name: receiver and backup integration
+      - name: receiver, diversity and display integration
         run: |
           make -C mods check-host
           sh sdr/test_receiver.sh
+      - name: reports and offline recovery
+        run: |
+          python3 -m unittest discover -s tools/receiver-report -p 'test_*.py'
+          python3 -m unittest discover -s tools/backup-audit -p 'test_*.py'
           python3 -m unittest discover -s tools/safe-restore -p 'test_*.py'
-          make -C extras/analg3n test
+      - name: PAL, NTSC, replay and DVR
+        run: make -C extras/analg3n test

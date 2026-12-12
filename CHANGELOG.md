@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · Receiver and offline tools
+
+- AP8 can publish synchronized fields before a USB reply finishes. AUTO rotates on sustained sync loss. DIV and MRC now consider modulation quality.
+- The analog menu saves the AP8 latency setting and reports field and canvas rates. The centered viewer recovers from replaced or truncated canvas files.
+- Standalone video tools stream BBD1 recordings in bounded memory, accelerate BOB scaling and protect AVI and MP4 outputs. The local preview marks stale input.
+- The [integration notes](docs/integration.zh-CN.md) cover host tests, offline reports and backup verification.
+
 ## Unreleased (Live Analog VTX Decode, Goggles 3 SDR Parity & Public Cleanup)
 
 - **FM-CVBS decoder: capture-gap line placement, relative colour killer, interlace relock, VBI blanking, PAL colour, dropout repair.** A capture window starts mid-field, so lines decoded before its first V-sync have no known row; `fm_cvbs_reset_line()` stages them (352-line ring) and `place_staged()` addresses them backwards from that V-sync, discarding an overflow instead of guessing. The colour killer now compares burst power against the noise measured in the same burst window (`K · 4 · noise / n`) with hysteresis and a bounded chroma gain (`1.0–8.0`), and drops colour lock on H-sync loss. A V-sync that lands in the half-line band re-phases the next H-sync once, keeping 262.5-line interlace aligned; a vertical-interval half-line is drawn black. PAL rotates the swinging burst back to the unswung axis per line and un-inverts V. Short dropouts (≤ 4 rows) are rebuilt from their neighbours at field end; longer holes keep the previous field. Host suite grew to 16 tests (`ALL PASS`): `4 ms` gap `23.21 dB` vs `9.57 dB` unplaced, `35 %` chroma band `24.77 dB`, interlaced `25.02 dB`, PAL 625i `24.04 dB`, windowed+reset `24.93 dB` vs `25.01 dB` whole, dropout repair blend `170,85`/`85,170`. The standard can also be forced by hand: `set-standard 0/1/2` (`--std auto|ntsc|pal`) sets `force_std`, rebuilds the line geometry and chroma LO table immediately, and `auto` resumes detection at the next V-sync. Forced PAL decodes `23.86 dB`, forced NTSC `25.02 dB`; the analog-menu STANDARD row already sends the command. The daemon calls `fm_cvbs_reset_line()` once per capture window. See [`findings/sdr/analog-fm-cvbs-and-ui.md`](findings/sdr/analog-fm-cvbs-and-ui.md).
