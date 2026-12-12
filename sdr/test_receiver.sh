@@ -51,6 +51,24 @@ if cmp -s "$tmp/03.ppm" "$tmp/04.ppm"; then
     echo "stalled and recovered receiver previews are identical" >&2
     exit 1
 fi
+preview_history() {
+    "$tmp/menu" --render "$tmp/history.ppm" ../mods/mods/analog-menu/themes/ice/theme.json 1 2 1 2 "$@"
+}
+for frame in 03 04; do
+    { printf 'capture_ms=%s000\n' "$frame"; cat "$tmp/status/$frame.status"; } > "$tmp/$frame.status"
+done
+preview_history "$tmp/03.status" "$tmp/04.status"
+if cmp -s "$tmp/history.ppm" "$tmp/04.ppm"; then
+    echo "history did not render the earlier stall" >&2
+    exit 1
+fi
+printf 'capture_ms=bad\nvideo_live=1\n' > "$tmp/bad.status"
+if preview_history "$tmp/04.status" "$tmp/03.status" 2>/dev/null ||
+   preview_history "$tmp/bad.status" 2>/dev/null; then
+    echo "invalid history timestamps accepted" >&2
+    exit 1
+fi
+echo "Receiver history and timestamp checks: PASS"
 cc_test bridge -rdynamic -fvisibility=hidden -pthread ../mods/loader/test_menu_bridge.c ../mods/loader/menu_bridge.c -ldl
 python3 -B s2_profile_preflight.py --selftest
 python3 -B test_profiles.py
@@ -69,14 +87,14 @@ if ADB=echo ODJI_DIR=/tmp/../invalid bash analog_ctl.sh status >/dev/null 2>&1; 
 fi
 # Read a complete matrix row from a fake local backend, including the new
 # columns. Override all wait and result settings so the test is deterministic.
-cat > "$tmp/status-stub" <<'STUB'
+cat > "$tmp/status stub" <<'STUB'
 #!/bin/sh
 case "$2" in
     "cat "*) printf '%s\n' route=host16 ant_mode=mrc latency=normal video_live=1 field_hz=50 canvas_hz=48 max_gap_ms=26 rx_lane=2 quality0=89 quality1=78 ant_switches=3 video_age_ms=8 canvas_age_ms=270 ;;
 esac
 STUB
-chmod +x "$tmp/status-stub"
-ADB="$tmp/status-stub" ODJI_DIR=/tmp/odji ODJI_ANTS=mrc ODJI_ROUTES=host16 \
+chmod +x "$tmp/status stub"
+ADB="$tmp/status stub" ODJI_ADB_WAIT=1 ODJI_DIR=/tmp/odji ODJI_ANTS=mrc ODJI_ROUTES=host16 \
   ODJI_MATCH_TRIES=1 ODJI_SECS=0 ODJI_MATRIX_OUT="$tmp/matrix.csv" \
   bash analog_matrix.sh >/dev/null
 python3 -B ../tools/receiver-report/receiver_report.py --matrix "$tmp/matrix.csv" -o "$tmp/matrix.html"

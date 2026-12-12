@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased · Receiver diagnostics and recording checks
+
+- Review 30 seconds of recent receiver states in Stats or replay saved snapshots in the host preview. Ignore unknown canvas modes when choosing between display sources.
+- Check numbered MJPEG AVI files for missing segments and damaged frame indexes. Supply a known final number to detect missing tail segments.
+- Compare verified backup manifests by top-level directory. Run offline host checks with `python3 tools/test_host.py`, including 48 synthetic PAL and NTSC recovery cases across two sample rates.
+
 ## Unreleased · Receiver history and long recordings
 
 - Record a local status file for a fixed duration and review a timeline that separates source outages, signal loss and canvas stalls.

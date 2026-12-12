@@ -50,7 +50,7 @@ ADB_WAIT="${ODJI_ADB_WAIT:-30}"
 adb_sh() {
     local i=0 out
     while [ "$i" -lt "$ADB_WAIT" ]; do
-        if out="$($ADB shell "$@" 2>/dev/null)"; then
+        if out="$("$ADB" shell "$@" 2>/dev/null)"; then
             printf '%s\n' "$out"
             return 0
         fi

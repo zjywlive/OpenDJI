@@ -4,6 +4,24 @@ Lean host-side utilities required for **ADB root**, **read-only status/recon**, 
 
 ---
 
+## Offline host tests on macOS and Linux
+
+Run `python3 tools/test_host.py` from the repository root or pass the script's
+absolute path from another directory. Use Python 3.9+, a native C compiler
+(`cc` or `CC`), GNU Make, Bash and standard Unix tools. The temporary directory
+must allow executables. Each run uses a fresh path containing spaces and
+removes its build outputs on exit.
+
+The runner calls `sh sdr/test_receiver.sh`, the standalone AnalG3N `make test`,
+the receiver report, backup audit and safe restore unit tests, and the restore
+self-test against synthetic files. It uses local stubs for device commands.
+It does not build firmware, contact devices or read real backups.
+
+NumPy enables the latency suite. FFmpeg adds AVI decoding, and FFmpeg plus
+ffprobe enable the latency video integration test. Missing optional checks
+print `SKIP`. Any failed suite prints `FAIL` and makes the runner exit nonzero
+after the remaining suites run. The summary counts only suites that ran.
+
 ## Layout
 
 ### `tools/duml/` — DUML v1 Client & N3 `fw 0900` Root Entry
