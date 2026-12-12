@@ -137,7 +137,7 @@ typedef struct {
 
 /* A missing receiver metric is -1. Do not infer video from RF power or
  * from the legacy frames counter, which also counts non-video updates. */
-enum { AM_CANVAS_NEVER = -2 }; /* distinguish explicit -1 on the wire from missing */
+enum { AM_AGE_NEVER = -2 }; /* distinguish explicit -1 on the wire from missing */
 typedef struct {
     int live, sticky, cvbs, field_hz, canvas_hz, age_ms, canvas_age_ms, max_gap_ms;
     int ant_switches, lane, quality0, quality1, low_latency;
@@ -159,7 +159,23 @@ typedef struct {
     char scan_mask[32]; /* hex, 88 bits: 11 bands x 8 channels */
 } am_status_t;
 
+/* One observed second per cell. Larger states take priority within a second. */
+enum { AM_H_EMPTY, AM_H_LIVE, AM_H_WAIT, AM_H_STALL, AM_H_LOSS, AM_H_DATA };
+enum { AM_HISTORY_SECONDS = 30 };
 typedef struct {
+    uint8_t state;
+    uint16_t losses, stalls, resumes, outages;
+} am_history_bin_t;
+
+typedef struct {
+    am_history_bin_t bins[AM_HISTORY_SECONDS];
+    long second;
+    struct timespec modified;
+    int previous, had_sync, uptime;
+} am_history_t;
+
+typedef struct {
+    am_history_t history;
     int blade;          /* 0 GOGGLE, 1 ANALOG, 2 AIR */
     int tab[3];
     int row[3];
@@ -752,21 +768,26 @@ static int am_metric(const char *text, const char *key, int max)
     return (int)v;
 }
 
+static int am_age_metric(const char *text, const char *key)
+{
+    const char *p = am_find_key(text, key);
+    if (p && !strncmp(p, "-1", 2) && (!p[2] || p[2] == '\n' || p[2] == '\r'))
+        return AM_AGE_NEVER;
+    return am_metric(text, key, INT32_MAX);
+}
+
 static am_rx_metrics_t am_rx_parse(const char *text)
 {
     char latency[16] = "";
     am_get_str(text, "latency", latency, sizeof latency);
-    const char *canvas = am_find_key(text, "canvas_age_ms");
-    int never = canvas && !strncmp(canvas, "-1", 2) &&
-                (!canvas[2] || canvas[2] == '\n' || canvas[2] == '\r');
     return (am_rx_metrics_t){
         .live = am_metric(text, "video_live", 1),
         .sticky = am_metric(text, "video_sticky", 1),
         .cvbs = am_metric(text, "cvbs", 1),
         .field_hz = am_metric(text, "field_hz", 1000),
         .canvas_hz = am_metric(text, "canvas_hz", 1000),
-        .age_ms = am_metric(text, "video_age_ms", INT32_MAX),
-        .canvas_age_ms = never ? AM_CANVAS_NEVER : am_metric(text, "canvas_age_ms", INT32_MAX),
+        .age_ms = am_age_metric(text, "video_age_ms"),
+        .canvas_age_ms = am_age_metric(text, "canvas_age_ms"),
         .max_gap_ms = am_metric(text, "max_gap_ms", INT32_MAX),
         .ant_switches = am_metric(text, "ant_switches", INT32_MAX),
         .lane = am_metric(text, "rx_lane", 2),
@@ -796,7 +817,7 @@ static const char *am_video_state(const am_status_t *st)
 {
     const am_rx_metrics_t *rx = &st->rx;
     if (rx->live == 1 && rx->age_ms >= 0 && rx->age_ms < 250) {
-        if (rx->canvas_age_ms == AM_CANVAS_NEVER) return "NO CANVAS";
+        if (rx->canvas_age_ms == AM_AGE_NEVER) return "NO CANVAS";
         if (rx->canvas_age_ms < 0) return "SYNC";
         return rx->canvas_age_ms < 250 ? "LIVE" : "STALLED";
     }
@@ -833,7 +854,8 @@ void am_status_parse(const char *text, am_status_t *st)
     if (am_get_int(text, "signal_db", &n.signal_db) == 0) n.fresh |= AM_SIGNAL;
     if (am_get_int(text, "temp_c", &n.temp_c) == 0) n.fresh |= AM_TEMP;
     if (am_get_int(text, "frames", &n.frames) == 0) any = 1;
-    if (am_get_int(text, "uptime_s", &n.uptime_s) == 0) n.fresh |= AM_UPTIME;
+    int uptime = am_metric(text, "uptime_s", INT32_MAX);
+    if (uptime >= 0) { n.uptime_s = uptime; n.fresh |= AM_UPTIME; }
     if (am_get_int(text, "recording", &n.recording) == 0) n.fresh |= AM_RECORDING;
     if (am_get_str(text, "die", n.die, sizeof n.die) == 0) n.fresh |= AM_RADIO;
     if (am_get_str(text, "air_model", n.air_model, sizeof n.air_model) == 0) any = 1;
@@ -857,6 +879,52 @@ static void am_apply_status(am_status_t *st, const char *text, long elapsed_ms)
     am_status_parse(text, st);
     st->rx.age_ms = am_add_age(st->rx.age_ms, elapsed_ms);
     st->rx.canvas_age_ms = am_add_age(st->rx.canvas_age_ms, elapsed_ms);
+}
+
+/* Sample on reads only. A repaint never advances the history. A file's
+ * age affects the current display but is not evidence of a new RF event. */
+static void am_history_sample(am_history_t *h, const am_status_t *st, long ms,
+                              struct timespec modified, long elapsed)
+{
+    long second = ms / 1000;
+    long shift = second - h->second;
+    int has_uptime = (st->fresh & AM_UPTIME) && st->uptime_s >= 0;
+    if (shift < 0 || shift >= AM_HISTORY_SECONDS || (has_uptime && st->uptime_s < h->uptime)) {
+        memset(h, 0, sizeof *h);
+    } else if (shift > 0) {
+        size_t keep = AM_HISTORY_SECONDS - (size_t)shift;
+        memmove(h->bins, h->bins + shift, keep * sizeof *h->bins);
+        memset(h->bins + keep, 0, (size_t)shift * sizeof *h->bins);
+    }
+    h->second = second;
+    if (has_uptime) h->uptime = st->uptime_s;
+    const am_rx_metrics_t *rx = &st->rx;
+    int prev = h->previous;
+    am_history_bin_t *bin = &h->bins[AM_HISTORY_SECONDS - 1];
+    int state;
+    if (elapsed < 0 || elapsed > 2000 || rx->live < 0 || rx->age_ms == -1 ||
+        (rx->age_ms >= 0 && rx->age_ms < 250 + elapsed) != rx->live) {
+        state = AM_H_DATA;
+        bin->outages += prev != AM_H_DATA;
+        h->had_sync = 0;
+    } else {
+        if (prev && prev != AM_H_DATA && h->modified.tv_sec == modified.tv_sec &&
+            h->modified.tv_nsec == modified.tv_nsec) return;
+        h->modified = modified;
+        if (!rx->live) {
+            if (rx->age_ms == AM_AGE_NEVER) h->had_sync = 0;
+            state = h->had_sync ? AM_H_LOSS : AM_H_WAIT;
+            bin->losses += state == AM_H_LOSS && prev != AM_H_LOSS;
+        } else {
+            h->had_sync = 1;
+            if (rx->canvas_age_ms < 0) state = AM_H_WAIT;
+            else state = rx->canvas_age_ms < 250 + elapsed ? AM_H_LIVE : AM_H_STALL;
+            bin->stalls += state == AM_H_STALL && prev == AM_H_LIVE;
+            bin->resumes += state == AM_H_LIVE && (prev == AM_H_LOSS || prev == AM_H_STALL);
+        }
+    }
+    if (bin->state < state) bin->state = (uint8_t)state;
+    h->previous = state;
 }
 
 /* --------------------------------------------------------------- mods --- */
@@ -1752,6 +1820,31 @@ static void am_draw_menu(uint32_t *fb, int stride, const am_theme_t *t,
 static am_rect_t am_effective_panel(const am_theme_t *t,
                                     const am_settings_t *s);
 
+static void am_draw_history(uint32_t *fb, int stride, const am_theme_t *t,
+                            const am_history_t *h, int x, int y, int w)
+{
+    const uint32_t colors[] = {t->line, t->accent, t->data, 0xffffb549u, 0xffff626bu, t->quiet};
+    const int heights[] = {2, 8, 4, 14, 20, 5};
+    unsigned losses = 0, stalls = 0, resumes = 0, outages = 0;
+    for (int i = 0; i < AM_HISTORY_SECONDS; i++) {
+        const am_history_bin_t *b = &h->bins[i];
+        losses += b->losses;
+        stalls += b->stalls;
+        resumes += b->resumes;
+        outages += b->outages;
+        int left = i * w / AM_HISTORY_SECONDS;
+        int right = (i + 1) * w / AM_HISTORY_SECONDS;
+        int height = heights[b->state];
+        am_rect(fb, stride, x + left, y + 52 - height, right - left - 3, height, colors[b->state]);
+    }
+    char summary[128];
+    snprintf(summary, sizeof summary, "30S   LOSS %u   STALL %u   RESUME %u   NO DATA %u",
+             losses, stalls, resumes, outages);
+    int sc = am_fit_scale(summary, am_clampi(t->font_scale, 1, 3), w - 146);
+    am_text(fb, stride, x, y, summary, sc, t->text);
+    am_text(fb, stride, x + w - am_text_w("BACK CLOSE", 2), y, "BACK CLOSE", 2, t->quiet);
+}
+
 static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
                     const am_settings_t *s, const am_status_t *st,
                     const am_ui_t *ui, const am_image_t *bg, long now_ms)
@@ -1794,8 +1887,9 @@ static void am_draw(uint32_t *fb, int stride, const am_theme_t *t,
             snprintf(help, sizeof help, "SEARCHING...   BACK CLOSE");
         else
             snprintf(help, sizeof help, "ARROWS MOVE   OK TUNE   BACK CLOSE");
-    } else if (ui->stats) {
-        snprintf(help, sizeof help, "BACK CLOSE");
+    } else if (ui->stats && !ui->trial) {
+        am_draw_history(fb, stride, t, &ui->history, x + 32, y + h - 78, w - 64);
+        return;
     } else if (ui->mods_page) {
         snprintf(help, sizeof help, "%s",
                  ui->toast[0] ? ui->toast
@@ -2636,7 +2730,7 @@ static int am_read_file(const char *path, char *buf, size_t n)
     return (int)got;
 }
 
-static void am_refresh_status(void)
+static void am_refresh_status(long ms)
 {
     struct stat info;
     struct timespec now;
@@ -2646,6 +2740,7 @@ static void am_refresh_status(void)
     FILE *fp = fopen(AM_STATUS, "rb");
     if (!fp) {
         am_apply_status(&g_st, "", -1);
+        am_history_sample(&g_ui.history, &g_st, ms, (struct timespec){0}, -1);
         return;
     }
     size_t n = fread(buf, 1, sizeof buf - 1, fp);
@@ -2655,6 +2750,7 @@ static void am_refresh_status(void)
     long elapsed = valid && !clock_gettime(CLOCK_REALTIME, &now)
                  ? am_status_elapsed(now, info.st_mtim) : -1;
     am_apply_status(&g_st, buf, elapsed);
+    am_history_sample(&g_ui.history, &g_st, ms, valid ? info.st_mtim : (struct timespec){0}, elapsed);
 }
 
 /* Write-then-rename: a kill mid-write must never leave a truncated file. */
@@ -3164,6 +3260,7 @@ static void *am_worker(void *arg)
         g_on = on;
         if (on && !was_on) {
             char buf[2048];
+            memset(&g_ui.history, 0, sizeof g_ui.history);
             if (am_read_file(AM_CONF_FILE, buf, sizeof buf) > 0)
                 am_settings_parse(buf, &g_set);
             am_scan_themes();
@@ -3181,7 +3278,7 @@ static void *am_worker(void *arg)
                    g_set.mode, g_set.sounds, g_set.bg_home, g_set.bg_idle);
         }
         if (on && (!was_on || ms - g_last_status >= (g_ui.stats ? 100 : 1000))) {
-            am_refresh_status();
+            am_refresh_status(ms);
             g_last_status = ms;
         }
         if (on && ms - g_last_theme > 2000) {

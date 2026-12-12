@@ -1,7 +1,7 @@
 /* Host test for the analog-menu logic + renderer (x86-64, no device).
  *
  *   ./test_analog_menu
- *   ./test_analog_menu --render OUT.ppm [theme.json] [blade 0-2] [tab] [mode 0|1] [page 0=menu,1=channel,2=stats,3=pending,4=right,5=nolink] [snapshot.status]
+ *   ./test_analog_menu --render OUT.ppm [theme.json] [blade 0-2] [tab] [mode 0|1] [page 0=menu,1=channel,2=stats,3=pending,4=right,5=nolink] [snapshot.status ...]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,27 +55,36 @@ static void preview(int argc, char **argv)
     s.freq_mhz = AM_BAND_FREQ[4][2];
     snprintf(s.theme, sizeof s.theme, "%s", t.name);
     am_status_defaults(&st);
-    if (argc > 8) {
-        /* Preview the snapshot at the instant it was saved. Never merge
-         * the demo values into a user-provided recording. */
-        FILE *f = fopen(argv[8], "rb");
-        if (!f) { perror(argv[8]); exit(2); }
+    init_ui(&ui);
+    int last_ms = -1;
+    for (int i = 8; i < argc; i++) {
+        /* Replay saved observations in order without mixing in demo data. */
+        FILE *f = fopen(argv[i], "rb");
+        if (!f) { perror(argv[i]); exit(2); }
         char data[2048];
         size_t len = fread(data, 1, sizeof data, f);
         int valid = len && len < sizeof data && !ferror(f) && !memchr(data, 0, len);
         fclose(f);
         if (!valid) { fprintf(stderr, "invalid status snapshot\n"); exit(2); }
         data[len] = 0;
-        am_apply_status(&st, data, 0);
-    } else {
+        int ms = am_metric(data, "capture_ms", INT32_MAX);
+        if (argc == 9 && !am_find_key(data, "capture_ms")) ms = 0;
+        if (ms <= last_ms) { fprintf(stderr, "expected increasing capture_ms\n"); exit(2); }
+        last_ms = ms;
+        long age = am_find_key(data, "source_issue") ? -1 : 0;
+        am_apply_status(&st, data, age);
+        struct timespec stamp = {ms / 1000, (ms % 1000) * 1000000L};
+        am_history_sample(&ui.history, &st, ms, stamp, age);
+    }
+    if (argc <= 8) {
         am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nframes=12345\nrecording=0\nuptime_s=3600\n"
                         "die=Sparrow2-USB3-5G\nair_model=P1 AIR\nair_sw=01.00.0800\n"
                         "scan_mask=000000ff0f000000000000\n"
                         "video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=49\n"
                         "video_age_ms=17\ncanvas_age_ms=21\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
                         "quality0=89\nquality1=74\nlatency=low\n", &st);
+        am_history_sample(&ui.history, &st, 0, (struct timespec){0}, 0);
     }
-    init_ui(&ui);
     ui.blade = am_clampi(blade, 0, 2);
     ui.tab[ui.blade] = am_clampi(tab, 0, am_tab_count(ui.blade) - 1);
     ui.row[ui.blade] = 0;
@@ -243,6 +252,64 @@ static void test_video(void)
     CHECK(am_present_due(1, 0, 0, 33), "menu-only cadence preserved");
 }
 
+static void test_history(void)
+{
+    am_history_t h = {0};
+    am_status_t st;
+    am_status_defaults(&st);
+    const char *ok = "video_live=1\nvideo_age_ms=3\ncanvas_age_ms=10\nuptime_s=50\n";
+    const char *lost = "video_live=0\nvideo_age_ms=306\ncanvas_age_ms=310\n";
+    const char *stall = "video_live=1\nvideo_age_ms=5\ncanvas_age_ms=250\n";
+    const char *waiting = "video_live=0\nvideo_age_ms=-1\ncanvas_age_ms=-1\n";
+    #define SAMPLE(text, ms, version, age) do { \
+        am_apply_status(&st, text, age); \
+        am_history_sample(&h, &st, ms, (struct timespec){version, 0}, age); \
+    } while (0)
+    SAMPLE(waiting, 0, 1, 0);
+    SAMPLE(ok, 500, 2, 0);
+    SAMPLE(ok, 1000, 2, 500);
+    CHECK(h.bins[29].state == AM_H_EMPTY && !h.bins[28].resumes,
+          "initial lock and rereading an aging snapshot create no events");
+    SAMPLE(ok, 1100, 3, 245);
+    CHECK(h.bins[29].state == AM_H_LIVE, "count the publication at source time");
+    SAMPLE(stall, 1200, 4, 0);
+    SAMPLE(stall, 1300, 5, 0);
+    SAMPLE(ok, 1400, 6, 0);
+    CHECK(h.bins[29].state == AM_H_STALL && h.bins[29].stalls == 1 && h.bins[29].resumes == 1,
+          "worst observation retained and continuous stall counted once");
+    SAMPLE(lost, 2000, 7, 0);
+    SAMPLE(lost, 2100, 8, 0);
+    SAMPLE(ok, 2300, 9, 0);
+    CHECK(h.bins[29].state == AM_H_LOSS && h.bins[29].losses == 1 && h.bins[29].resumes == 1,
+          "loss and recovery counted once");
+    SAMPLE("", 3100, 0, -1);
+    SAMPLE("", 3200, 0, -1);
+    SAMPLE(waiting, 3300, 10, 0);
+    SAMPLE(ok, 3400, 11, 0);
+    CHECK(h.bins[29].state == AM_H_DATA && h.bins[29].outages == 1 &&
+          !h.bins[29].losses && !h.bins[29].resumes, "no signal events across source outage");
+    SAMPLE(ok, 31000, 12, 0);
+    CHECK(h.bins[0].losses == 1 && h.bins[1].outages == 1, "expire only old seconds");
+    SAMPLE("video_live=0\nuptime_s=1\n", 32000, 13, 0);
+    CHECK(!h.bins[0].outages && !h.bins[29].losses, "restart clears old history");
+    SAMPLE(stall, 34000, 14, 0);
+    SAMPLE(ok, 64000, 15, 0);
+    CHECK(h.bins[0].state == AM_H_EMPTY && !h.bins[29].resumes, "discard a whole expired window");
+    SAMPLE(lost, 200, 16, 0);
+    CHECK(!h.bins[29].losses, "reset if time moves backwards");
+    SAMPLE(ok, 1000, 17, 0);
+    SAMPLE("video_live=0\nvideo_age_ms=garbage\nuptime_s=oops\n", 2000, 18, 0);
+    CHECK(h.bins[28].state == AM_H_LIVE && !(st.fresh & AM_UPTIME) &&
+          h.bins[29].outages == 1 && !h.bins[29].losses, "bad ages do not prove loss or restart");
+    SAMPLE("video_live=1\nvideo_age_ms=bogus\ncanvas_age_ms=10\n", 3000, 19, 0);
+    SAMPLE(lost, 4000, 20, 0);
+    CHECK(!h.bins[29].losses && !h.had_sync, "bad field age cannot establish prior lock");
+    SAMPLE(ok, 5000, 21, 0);
+    SAMPLE(waiting, 6000, 22, 0);
+    CHECK(h.bins[29].state == AM_H_WAIT && !h.bins[29].losses, "explicit never is a fresh start");
+    #undef SAMPLE
+}
+
 static void test_receiver(void)
 {
     am_settings_t s;
@@ -332,6 +399,7 @@ int main(int argc, char **argv)
     test_video();
     test_video_sources();
     test_receiver();
+    test_history();
     CHECK(am_fit_scale("ABC", 2, 1000) == 2, "fit keeps scale");
     CHECK(am_fit_scale("ABCDEFGHIJ", 4, 130) == 2, "fit shrinks");
     CHECK(am_fit_scale("ABCDEFGHIJ", 4, 10) == 1, "fit floor 1");
@@ -923,6 +991,25 @@ int main(int argc, char **argv)
             }
         }
         CHECK(field_ink && canvas_ink && !overflow, "both ages fit above the small panel signal strip");
+        memset(fb, 0, (size_t)AM_FRAME_W * AM_FRAME_H * 4);
+        am_history_t h = {0};
+        h.bins[26].state = AM_H_LIVE;
+        h.bins[27].state = AM_H_STALL;
+        h.bins[28].state = AM_H_LOSS;
+        h.bins[29].state = AM_H_DATA;
+        t.font_scale = 4;
+        am_history_t before = h;
+        for (int repeat = 0; repeat < 3; repeat++)
+            am_draw_history(fb, AM_FRAME_W, &t, &h, 32, 322, 576);
+        CHECK(!memcmp(&before, &h, sizeof h), "painting does not change history");
+        for (int y = 0; y < 400; y++)
+            for (int x = 0; x < 640; x++)
+                if (fb[y * AM_FRAME_W + x] && (x < 32 || x >= 608 || y < 322 || y >= 374)) overflow++;
+        CHECK(!overflow, "history fits minimum footer");
+        const uint32_t *bottom = fb + 373 * AM_FRAME_W + 32;
+        CHECK(bottom[26*576/30] == t.accent && bottom[27*576/30] == 0xffffb549u &&
+              bottom[28*576/30] == 0xffff626bu && bottom[29*576/30] == t.quiet,
+              "history colors separate publication, stall, loss and unreadable source");
         free(fb);
     }
 

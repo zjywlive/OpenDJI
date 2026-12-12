@@ -47,6 +47,21 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   Empty, future-dated or expired status files (over two seconds old)
   show NO DATA. Stale telemetry is hidden while the mode interlock retains
   its last known state. Old capture counts never imply successful decoding.
+- **30-second history** is visible in the Stats footer while the menu is open.
+  Each bar represents one second, with the newest at the right. Tall red
+  bars show lost sync after a lock, amber shows a stalled canvas, and
+  the theme accent shows fresh fields and canvas. Short bars mean waiting
+  for evidence or unavailable data. A thin line means no new observation.
+  Within a second, unavailable data takes priority over loss, stall,
+  waiting and live video, in that order.
+  LOSS and STALL count observed transitions into those states. RESUME
+  counts returns directly from either state to fresh video. NO DATA counts
+  runs of missing, stale or unusable receiver readings, including an
+  unavailable first sample. They break continuity for signal events.
+  Reopening the menu or seeing uptime fall clears history. The menu
+  samples every 100 ms in Stats and every second on other pages. Repeated
+  reads with the same file timestamp do not add signal events. Short
+  events between samples may be missed. Nothing is logged to disk.
 - **DVR:** source, quality, reception log, record and gallery actions; the
   RECORD row reads `recording` from `analog.status` and shows START/STOP, with
   a `REC` marker in the signal strip while recording.
@@ -290,4 +305,13 @@ affect the preview. A missing temperature is shown as a dash.
 ```sh
 cc -O2 -I../.. test_analog_menu.c -lm -o test_analog_menu
 ./test_analog_menu --render snapshot.ppm themes/ice/theme.json 1 2 1 2 sample.status
+```
+
+To replay a sequence from the [local recorder](../../../tools/receiver-report/README.md),
+pass snapshots in strictly increasing `capture_ms` order. File timestamps on
+the host are ignored. The footer shows the last 30 one-second bins ending
+at the last observation. A single older snapshot may omit `capture_ms`.
+
+```sh
+./test_analog_menu --render history.ppm themes/ice/theme.json 1 2 1 2 ./session-01/*.status
 ```
