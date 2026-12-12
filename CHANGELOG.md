@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased · Automatic video format changes and verification
+
+- Prevent streaming AUTO mode from publishing a field decoded with the previous video standard. Accept partial sync evidence in the Stats history.
+- Add optional FFmpeg decoding to the segmented AVI audit and a loopback mirror check to the host test runner.
+- Compare the disaster recovery registry with verified archive inventories and capture summaries to identify missing or ambiguous bundles.
+
 ## Unreleased · Receiver diagnostics and recording checks
 
 - Review 30 seconds of recent receiver states in Stats or replay saved snapshots in the host preview. Ignore unknown canvas modes when choosing between display sources.
