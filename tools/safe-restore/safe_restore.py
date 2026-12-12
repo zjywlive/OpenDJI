@@ -8,7 +8,7 @@ Design (see findings/root-and-security/bootchain-ab-and-recovery.md):
                <backup-dir>/<name>.img + manifest.json. Never writes to the device.
   - verify   : re-check a backup dir against the device (or against itself with --map).
   - restore  : WRITES a partition. Multi-gated (see GATES below), then writes via
-               adb push + dd conv=fsync, then verifies by streaming the target back
+               adb push + dd + sync, then verifies by streaming the target back
                and comparing sha256; retries once on mismatch.
   - selftest : fully offline — synthesizes fake block devices as files (via --map)
                and exercises every gate. No device, no root.
@@ -120,7 +120,11 @@ class Map:
         """Full read (selftest/offline + small partitions)."""
         if self.mapdir is not None:
             return (self.mapdir / f"{name}.img").read_bytes()
-        return adb_out(self.adb, f"dd if={self._node(name)} bs=4M")
+        # toybox dd on G3 fw 1600 (build 38460) rejects bs=4M ("illegal number");
+        # numeric-only block sizes are portable across the observed toybox builds.
+        # 2>/dev/null: this adbd merges stderr into exec-out, and toybox dd's
+        # records summary (with its variable timing text) would corrupt the image.
+        return adb_out(self.adb, f"dd if={self._node(name)} bs=4096 2>/dev/null")
 
     def read_stream(self, name: str):
         """Streaming read generator (host-side hashing, live mode)."""
@@ -134,7 +138,7 @@ class Map:
                     yield chunk
             return
         node = self._node(name)
-        proc = subprocess.Popen(self.adb + ["exec-out", f"dd if={node} bs=4M"],
+        proc = subprocess.Popen(self.adb + ["exec-out", f"dd if={node} bs=4096 2>/dev/null"],
                                 stdout=subprocess.PIPE)
         assert proc.stdout is not None
         try:
@@ -145,18 +149,22 @@ class Map:
                 yield chunk
         finally:
             proc.stdout.close()
-            proc.wait()
+            rc = proc.wait()
+        if rc:
+            raise RuntimeError(f"{name}: read exited with status {rc}")
 
     def write(self, name: str, src_host: Path) -> None:
-        """Push image to /data/local/tmp, then dd with fsync. Map mode: file copy."""
+        """Push image to /data/local/tmp, then dd followed by sync. Map mode: file copy."""
         if self.mapdir is not None:
             (self.mapdir / f"{name}.img").write_bytes(src_host.read_bytes())
             return
         remote = f"/data/local/tmp/safe_restore_{name}.img"
         subprocess.run(self.adb + ["push", str(src_host), remote],
                        capture_output=True, check=True, timeout=1800)
+        # toybox dd on G3 fw 1600 disables conv options ("dd: conv option
+        # disabled"); rely on the trailing sync below instead of conv=fsync.
         out = adb_line(self.adb,
-                       f"dd if={remote} of={self._node(name)} bs=4M conv=fsync")
+                       f"dd if={remote} of={self._node(name)} bs=4096")
         adb_line(self.adb, f"sync; rm -f {remote}")
         if "records in" not in out and "+" not in out:
             raise RuntimeError(f"dd write output unexpected for {name}: {out!r}")
@@ -194,13 +202,20 @@ class Map:
         return None
 
 
-def sha256_of(data_iter) -> tuple[str, int]:
+def sha256_of(data_iter, copy_to=None) -> tuple[str, int]:
     h = hashlib.sha256()
     n = 0
     for chunk in data_iter:
+        if copy_to is not None:
+            copy_to.write(chunk)
         h.update(chunk)
         n += len(chunk)
     return h.hexdigest(), n
+
+
+def hash_image(img: Path) -> tuple[str, int]:
+    with img.open("rb") as f:
+        return sha256_of(iter(lambda: f.read(1 << 20), b""))
 
 
 def load_manifest(bdir: Path) -> dict:
@@ -223,35 +238,48 @@ def cmd_backup(args) -> int:
     if (bdir / "manifest.json").exists():
         manifest = load_manifest(bdir)
     failures = []
+    completed = 0
     for name in names:
-        if not m.exists(name):
-            print(f"  [skip] {name}: not present on device")
-            continue
-        print(f"[backup] {name} ...", flush=True)
-        h1, n1 = sha256_of(m.read_stream(name))
-        h2, n2 = sha256_of(m.read_stream(name))   # re-read confirm
-        if h1 != h2 or n1 != n2:
+        if not name.isascii() or not name.isidentifier():
+            print(f"  [FAIL] invalid partition name {name!r}")
             failures.append(name)
-            print(f"  [FAIL] {name}: re-read mismatch (unstable read?) h1={h1[:12]} h2={h2[:12]}")
             continue
-        img = bdir / f"{name}.img"
-        if args.map is None:
-            # stream to disk
-            with img.open("wb") as f:
-                for chunk in m.read_stream(name):
-                    f.write(chunk)
-            h3, _ = sha256_of((lambda: iter([img.read_bytes()]))())
-            if h3 != h1:
-                failures.append(name)
-                print(f"  [FAIL] {name}: on-disk copy hash mismatch")
+        try:
+            if not m.exists(name):
+                if args.partitions:
+                    raise RuntimeError("requested partition missing")
+                print(f"  [skip] {name}: not present on device")
                 continue
-        else:
-            img.write_bytes(m.read(name))
-        manifest["partitions"][name] = {"size": n1, "sha256": h1}
-        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=1))
-        print(f"  [ok] {name}: {n1} B sha256={h1[:16]}…")
-    if failures:
-        print(f"BACKUP INCOMPLETE: {failures}")
+            print(f"[backup] {name} ...", flush=True)
+            expected = m.size(name)
+            if expected <= 0:
+                raise RuntimeError("empty partition")
+            # Keep the previous image intact until both reads and the on-disk
+            # copy agree. Stage on the same filesystem for atomic replacement.
+            with tempfile.TemporaryDirectory(dir=bdir) as td:
+                staged = Path(td) / "image"
+                with staged.open("wb") as f:
+                    digest, size = sha256_of(m.read_stream(name), copy_to=f)
+                if size != expected:
+                    raise RuntimeError(f"read {size} bytes, expected {expected}")
+                if sha256_of(m.read_stream(name)) != (digest, size):
+                    raise RuntimeError("re-read mismatch")
+                if hash_image(staged) != (digest, size):
+                    raise RuntimeError("on-disk copy mismatch")
+                updated = dict(manifest["partitions"])
+                updated[name] = {"size": size, "sha256": digest}
+                staged_manifest = Path(td) / "manifest.json"
+                staged_manifest.write_text(json.dumps(dict(manifest, partitions=updated), indent=1))
+                staged.replace(bdir / f"{name}.img")
+                staged_manifest.replace(bdir / "manifest.json")
+                manifest["partitions"] = updated
+            completed += 1
+            print(f"  [ok] {name}: {size} B sha256={digest[:16]}…")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            failures.append(name)
+            print(f"  [FAIL] {name}: {exc}")
+    if failures or not completed:
+        print(f"BACKUP INCOMPLETE: {failures or 'no partitions read'}")
         return 1
     print("backup complete + double-verified")
     return 0
@@ -341,22 +369,34 @@ def cmd_restore(args) -> int:
 def cmd_verify(args) -> int:
     man = load_manifest(Path(args.backup))
     m = Map(args.adb, args.map)
+    if not man["partitions"]:
+        print("[verify] empty manifest")
+        return 1
     rc = 0
     for name, ent in sorted(man["partitions"].items()):
+        if not name.isascii() or not name.isidentifier():
+            print(f"[verify] invalid partition name {name!r}")
+            rc = 1
+            continue
         img = Path(args.backup) / f"{name}.img"
-        if not img.exists():
-            print(f"[verify] {name}: image missing"); rc = 1; continue
-        h, n = sha256_of(iter([img.read_bytes()]))
-        ok_img = (h == ent["sha256"] and n == ent["size"])
+        try:
+            h, n = hash_image(img)
+        except OSError as exc:
+            print(f"[verify] {name}: image read failed: {exc}")
+            rc = 1
+            continue
+        ok_img = n > 0 and h == ent["sha256"] and n == ent["size"]
         line = f"[verify] {name}: image {'ok' if ok_img else 'CORRUPT'}"
         if args.live:
             try:
                 lh, ln = sha256_of(m.read_stream(name))
-                line += f" | device {'MATCH' if (lh == ent['sha256']) else 'DIFFERS'}"
-                if lh != ent["sha256"]:
+                match = lh == ent["sha256"] and ln == ent["size"] == m.size(name)
+                line += f" | device {'MATCH' if match else 'DIFFERS'}"
+                if not match:
                     rc = 1
-            except Exception as e:
-                line += f" | device read failed: {e}"
+            except (OSError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+                line += f" | device read failed: {exc}"
+                rc = 1
         print(line)
         if not ok_img:
             rc = 1
