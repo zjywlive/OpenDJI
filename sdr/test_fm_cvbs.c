@@ -532,6 +532,72 @@ static int check_resume_phases(const int16_t *iq, uint32_t count,
     return failures;
 }
 
+/* Test 23: the first complete field tells AUTO which geometry to use.
+ * Publish it only if that geometry was already in use. */
+static int check_auto_resume(const uint32_t *ref, int pal, uint32_t rate)
+{
+    static fm_cvbs_demod_t d;
+    const cvbs_std_t std = pal ? CVBS_STD_PAL : CVBS_STD_NTSC;
+    const int height = pal ? 288 : 240;
+    const uint32_t field = pal ? rate / 50u : rate / 60000u * 1001u;
+    const uint32_t prefix = rate / 250u, margin = rate / 30000u;
+    const int color = rate == 15360000u;
+    uint32_t count = 0;
+    int16_t *iq = synthesize_fm_iq_std(ref, rate, 6, 22.0f, 90000.0f,
+                                       color ? 4000000.0f : 2500000.0f,
+                                       1, 1.0f, 1, pal, &count);
+    if (!iq || count < 5 * field + margin) {
+        free(iq);
+        fprintf(stderr, "FAIL TEST23 short fixture\n");
+        return 1;
+    }
+    int failures = 0;
+    for (int initial_pal = 0; initial_pal <= 1; ++initial_pal)
+    for (int odd = 0; odd <= 1; ++odd)
+    for (int known = 0; known <= 1; ++known) {
+        unsigned callbacks = 0;
+        fm_cvbs_init(&d, rate, color);
+        if (initial_pal) {
+            fm_cvbs_set_std(&d, CVBS_STD_PAL);
+            fm_cvbs_set_std(&d, CVBS_STD_AUTO);
+        }
+        d.on_synced_field = count_field;
+        d.field_context = &callbacks;
+        int partial = fm_cvbs_push_i16(&d, iq, prefix, 1);
+        uint32_t boundary = (2 + odd) * field;
+        uint32_t start = boundary - field / 2;
+        if (known) fm_cvbs_set_gap(&d, start - prefix);
+        partial += fm_cvbs_push_i16(&d, iq + 2 * start, field / 2 + field, 3);
+        unsigned early = callbacks;
+        int changed = initial_pal != pal;
+        uint32_t end = boundary + field;
+        int first = fm_cvbs_push_i16(&d, iq + 2 * end, margin, 4);
+        int bad = partial || early || first != !changed || callbacks != (unsigned)first ||
+                  d.frames_completed != callbacks || d.synced_fields != callbacks ||
+                  d.detected_std != std || d.out_h != height;
+        int published = first;
+        if (changed) {
+            published = fm_cvbs_push_i16(&d, iq + 2 * (end + margin), field, 5);
+            end += field;
+        }
+        /* The generator shifts the source by one row on odd fields. */
+        double psnr = compute_luma_psnr_h(ref + (odd ^ changed) * 640, d.fb, height);
+        printf("TEST23 %s rate=%u initial=%s odd=%d known=%d early=%u first=%d"
+               " callbacks=%u height=%d psnr=%.2f dB\n", pal ? "PAL" : "NTSC", rate,
+               initial_pal ? "PAL" : "NTSC", odd, known, early, first, callbacks, d.out_h, psnr);
+        if (bad || published != 1 || callbacks != 1 || d.synced_fields != 1 ||
+            d.frames_completed != 1 || d.detected_std != std || d.out_h != height ||
+            d.last_vsync_pos < prefix + end - start || d.last_vsync_pos >= prefix + end - start + margin ||
+            d.relock_row_offset || psnr < 20.0) {
+            fprintf(stderr, "FAIL TEST23 pal=%d rate=%u initial_pal=%d odd=%d known=%d\n",
+                    pal, rate, initial_pal, odd, known);
+            failures++;
+        }
+    }
+    free(iq);
+    return failures;
+}
+
 static int check_ap8_chunks(const int8_t *ph, uint32_t count, uint32_t rate, uint32_t block)
 {
     static fm_cvbs_demod_t whole, split;
@@ -1308,6 +1374,11 @@ int main(int argc, char **argv)
                                   2500000.0f, 1, &nsamp);
         failures += check_resume_phases(iq, nsamp, ref_gap, CVBS_STD_PAL, 7680000u);
         free(iq);
+
+        failures += check_auto_resume(ref_img, 0, 7680000u);
+        failures += check_auto_resume(ref_gap, 1, 7680000u);
+        failures += check_auto_resume(ref_img, 0, 15360000u);
+        failures += check_auto_resume(ref_gap, 1, 15360000u);
     }
 
     if (ppm_out) {

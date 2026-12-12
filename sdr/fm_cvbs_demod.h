@@ -228,6 +228,8 @@ void fm_cvbs_set_gap(fm_cvbs_demod_t *d, uint32_t missing_samples);
 /* For streaming input, increment seq for contiguous chunks. On startup,
  * a sequence break of unknown length or a gap crossing the field boundary,
  * wait for the first real vertical pulse before accepting a complete field.
+ * In AUTO a field that changes the detected standard establishes geometry
+ * only. It is excluded from push results, completed/synced counts and callbacks.
  * Snapshot callers using fm_cvbs_reset_line keep their staged line placement. */
 int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq);

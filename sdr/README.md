@@ -85,6 +85,14 @@ field retains row placement. The legacy snapshot path retains its explicit
 line reset. TEST21 checks resumption after sparse PAL input, and the AP8
 tests verify callback timing after an NTSC sequence break at both rates.
 
+In streaming AUTO mode, a field that changes the detected standard was
+decoded using the previous geometry. The decoder uses its boundary for
+alignment and waits for the next complete field before publishing. A
+matching standard adds no extra wait. TEST23 checks both starting standards,
+both field parities and known and unknown gaps at 7.68 and 15.36 MSPS.
+These are synthetic checks. Legacy snapshot operations keep their existing
+field counting behavior.
+
 Run `sh sdr/test_receiver.sh` from the repository root for the host suite.
 `sh sdr/run_quality.sh` emits CSV for 24 deterministic PAL/NTSC scenes.
 The [report tool](../tools/receiver-report/README.md) summarizes saved

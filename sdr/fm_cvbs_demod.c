@@ -858,7 +858,7 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
         }
         /* Broad V-sync pulse detection (>= 13.5 us continuous sync) */
         if (d->sync_run >= vsync_s && d->vsync_cooldown == 0) {
-            const int acquiring = d->vsync_armed;
+            int acquiring = d->vsync_armed;
             d->vsync_count++;
             if (d->last_vsync_pos != 0u && d->sample_pos > d->last_vsync_pos) {
                 uint64_t gap = d->sample_pos - d->last_vsync_pos;
@@ -905,9 +905,15 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
                 }
                 /* Geometry and the chroma LO table are per-standard; refresh only
                  * when the decision actually changes (once per standard switch). */
-                if (d->detected_std != was) fm_cvbs_apply_std(d);
+                if (d->detected_std != was) {
+                    fm_cvbs_apply_std(d);
+                    /* In a stream the field just measured was drawn with the
+                     * old geometry. Use this pulse to start the first field
+                     * with the new geometry, including its row correction. */
+                    if (d->seq_valid && d->force_std == CVBS_STD_AUTO) acquiring = 1;
+                }
             }
-            if (d->cur_line > 100) {
+            if (!acquiring && d->cur_line > 100) {
                 d->frames_completed++;
                 /* A missing pulse can advance the flywheel. Require observed
                  * line edges on at least half the lines for live video. */
