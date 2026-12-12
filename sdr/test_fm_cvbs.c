@@ -496,6 +496,21 @@ static int check_ap8_chunks(const int8_t *ph, uint32_t count, uint32_t rate, uin
         fprintf(stderr, "FAIL AP8 low-latency chunks at %u Hz\n", rate);
         return 1;
     }
+    /* After an unknown gap at 4 ms, the pulse near 16.7 ms establishes
+     * position only. The first complete NTSC field ends near 33.3 ms. */
+    fm_cvbs_init(&split, rate, 1);
+    callbacks = 0;
+    uint32_t ms = rate / 1000u;
+    if (count < 35 * ms) return 1;
+    fm_cvbs_push_phase_stream(&split, ph, ms, 1, count_field, &callbacks);
+    fm_cvbs_push_phase_stream(&split, ph + 4 * ms, 16 * ms, 3, count_field, &callbacks);
+    unsigned premature = callbacks;
+    fm_cvbs_push_phase_stream(&split, ph + 20 * ms, 15 * ms, 4, count_field, &callbacks);
+    printf("AP8 resume rate=%u partial=%u through_35ms=%u\n", rate, premature, callbacks);
+    if (premature || callbacks != 1 || split.synced_fields != 1) {
+        fprintf(stderr, "FAIL AP8 first post-gap field at %u Hz\n", rate);
+        return 1;
+    }
     return 0;
 }
 
@@ -1167,6 +1182,57 @@ int main(int argc, char **argv)
             }
             printf("TEST20 57ms gap (observation) %s: windows=%u completed_fields=%u\n",
                    predict ? "GAP-AWARE" : "RESET", windows, d.frames_completed);
+        }
+        /* Within a field, short known gaps retain placement. A hint must
+         * never be carried forward to a later discontinuity. */
+        fm_cvbs_init(&d, 15360000u, 1);
+        fm_cvbs_set_std(&d, CVBS_STD_PAL);
+        fm_cvbs_push_i16(&d, iq, win, 1);
+        uint32_t skipped = 983;
+        fm_cvbs_set_gap(&d, skipped);
+        fm_cvbs_push_i16(&d, iq + 2u * (win + skipped), win, 3);
+        if (d.line_unplaced || d.vsync_armed || d.gap_missing_samples || d.cur_line < 120) {
+            fprintf(stderr, "FAIL TEST20 short known gap lost placement\n");
+            failures++;
+        }
+        fm_cvbs_set_gap(&d, skipped);
+        fm_cvbs_push_i16(&d, iq + 2u * (2 * win + skipped), win, 4);
+        if (d.gap_missing_samples) {
+            fprintf(stderr, "FAIL TEST20 stale gap hint\n");
+            failures++;
+        }
+
+        /* Reuse the sparse recording up to 732 ms, then restore the full
+         * sample stream. Pulses at 740 and 760 ms bound a clean PAL field.
+         * Stop just past the second pulse so no next-field pixels leak in. */
+        for (int predict = 0; predict < 2; ++predict) {
+            fm_cvbs_init(&d, 15360000u, 1);
+            fm_cvbs_set_std(&d, CVBS_STD_PAL);
+            uint32_t off = 0;
+            for (uint32_t k = 0; k < 12; ++k, off += win + gap) {
+                if (k && predict) fm_cvbs_set_gap(&d, gap);
+                fm_cvbs_push_i16(&d, iq + 2u * off, win, 1 + 2*k);
+            }
+            uint64_t before = d.sample_pos;
+            if (predict) fm_cvbs_set_gap(&d, gap);
+            const uint32_t ms = 15360;
+            fm_cvbs_push_i16(&d, iq + 2u * off, 10 * ms, 25);
+            uint32_t early = d.synced_fields;
+            uint64_t first = d.last_vsync_pos;
+            off += 10 * ms;
+            fm_cvbs_push_i16(&d, iq + 2u * off, 19 * ms, 26);
+            uint64_t elapsed = d.last_vsync_pos - before;
+            double psnr = compute_luma_psnr_h(ref_gap, d.fb, 288);
+            printf("TEST21 PAL resume %s: early=%u synced=%u relock=%.3f ms psnr=%.2f dB\n",
+                   predict ? "known" : "unknown", early, d.synced_fields,
+                   (double)elapsed / ms, psnr);
+            if (early || d.synced_fields != 1 || first < before + 8 * ms ||
+                first >= before + 9 * ms || elapsed < 28 * ms || elapsed >= 29 * ms ||
+                d.vsync_gap_samples < 20 * ms - 128 || d.vsync_gap_samples > 20 * ms + 128 ||
+                d.sample_pos != before + 29 * ms || psnr < 20.0) {
+                fprintf(stderr, "FAIL TEST21 resuming after sparse PAL\n");
+                failures++;
+            }
         }
         free(iq);
     }

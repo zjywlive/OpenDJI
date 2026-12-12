@@ -69,7 +69,7 @@ typedef struct {
     int      sync_run;         /* consecutive samples below sync threshold */
     int      hsync_locked;     /* 1 = flywheel PLL locked to H-sync phase, 0 = acquiring */
     int      missed_hsync;     /* consecutive free-run lines without H-sync */
-    int      vsync_armed;      /* prevents re-triggering V-sync during same vertical interval */
+    int      vsync_armed;      /* streaming gap: next real V-sync only establishes phase */
     int      vsync_cooldown;   /* lines until next V-sync allowed */
     int      cur_line;         /* current line index within field */
     int      lines_last_field; /* detected lines in previous field (for NTSC/PAL auto) */
@@ -180,9 +180,8 @@ typedef struct {
     uint32_t last_seq;         /* continuous-intake sequence */
     int      seq_valid;
     /* Samples that elapsed between two capture windows (wall-clock, converted
-     * by the caller).  A gap keeps the row known: the field phase advances by
-     * gap_samples / nom_line_samples, so a 4 ms window can be placed without
-     * waiting for a V-sync. */
+     * by the caller). Keep the estimated row only inside a known field.
+     * A gap of unknown size or one crossing a field needs a new V-sync. */
     uint32_t gap_missing_samples;
 } fm_cvbs_demod_t;
 
@@ -216,12 +215,14 @@ int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
  * and feeds the same baseband/sync/colour pipeline. */
 int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count);
 
-/* Continuous intake: arbitrary-length chunks.  seq must increase by one for
- * contiguous data; any other value declares a gap and re-locks the PLL.  The
- * first call after init (seq_valid == 0) also re-locks. */
-/* Declare how many signal samples were lost since the previous window.  Call
- * immediately before a push whose seq breaks contiguity.  0 = plain reset. */
+/* Optionally give the number of missing samples immediately before a
+ * discontinuous push. Zero means unknown. A hint applies to one push only. */
 void fm_cvbs_set_gap(fm_cvbs_demod_t *d, uint32_t missing_samples);
+
+/* For streaming input, increment seq for contiguous chunks. On startup,
+ * a sequence break of unknown length or a gap crossing the field boundary,
+ * wait for the first real vertical pulse before accepting a complete field.
+ * Snapshot callers using fm_cvbs_reset_line keep their staged line placement. */
 int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count, uint32_t seq);
