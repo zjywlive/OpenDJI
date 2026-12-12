@@ -14,6 +14,9 @@ depends on producer cadence, copying and display refresh.
 
 The viewer checks both `sdr-canvas.shm` and `sdr-canvas.bin` on each active poll.
 It tracks the file identity, modification time and sequence independently.
+An unknown mode is skipped before comparing timestamps so it cannot hide a
+valid update from the other file. Digital mode (0) remains a valid update
+that suppresses drawing. Analog (1) and scanning (2) draw the overlay.
 When both have updates, it chooses the newer timestamp and prefers `.shm` on a
 tie. A stopped producer's unchanged file is skipped on subsequent polls.
 Timestamps alone cannot establish which producer is live at startup.

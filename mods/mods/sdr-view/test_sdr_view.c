@@ -65,7 +65,18 @@ static void test_canvas_changes(void)
     frame.pixels[0] = 66;
     assert(pwrite(b, &frame, sizeof frame, 0) == sizeof frame);
     assert(sv_read_canvas(&reader, shm, bin, &snap) == 0 && snap.pixels[0] == 66);
+    /* A newer, unrenderable mode must not consume the valid .bin update. */
+    frame.hdr.mode = 3;
+    frame.pixels[0] = 77;
+    assert(pwrite(n, &frame, sizeof frame, 0) == sizeof frame);
+    assert(futimens(b, old) == 0 && futimens(n, newer) == 0);
+    reader = (sv_canvas_reader_t){0};
+    int fallback = sv_read_canvas(&reader, shm, bin, &snap);
+    uint32_t pixel = snap.pixels[0];
+    int repeat = sv_read_canvas(&reader, shm, bin, &snap);
     assert(unlink(shm) == 0 && unlink(bin) == 0);
+    assert(fallback == 0 && pixel == 66);
+    assert(repeat == -1);
     assert(sv_read_canvas(&reader, shm, bin, &snap) == -1);
     close(m);
     close(b);
@@ -84,6 +95,13 @@ int main(void)
     size_t full_sz = sizeof(h) + (size_t)SV_CANVAS_W * SV_CANVAS_H * 4u;
     assert(sv_validate_canvas(&h, full_sz) == 1);
     assert(sv_validate_canvas(&h, full_sz - 4) == 0);
+    h.mode = 0; /* digital suppresses the overlay */
+    assert(sv_validate_canvas(&h, full_sz) == 1);
+    h.mode = 2; /* scanning */
+    assert(sv_validate_canvas(&h, full_sz) == 1);
+    h.mode = 3;
+    assert(sv_validate_canvas(&h, full_sz) == 0);
+    h.mode = 1;
     h.magic = 0x12345678u;
     assert(sv_validate_canvas(&h, full_sz) == 0);
 

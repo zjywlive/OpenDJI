@@ -97,6 +97,7 @@ int sv_validate_canvas(const sv_canvas_hdr_t *h, size_t file_size)
 {
     if (!h || h->magic != SV_CANVAS_MAGIC) return 0;
     if (h->w != SV_CANVAS_W || h->h != SV_CANVAS_H) return 0;
+    if (h->mode > 2u) return 0; /* digital, analog or scanning */
     size_t need = sizeof(*h) + (size_t)h->w * (size_t)h->h * 4u;
     return file_size >= need ? 1 : 0;
 }
