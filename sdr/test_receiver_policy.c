@@ -8,6 +8,9 @@ int main(void)
     odji_rx_state s = {0};
     assert(odji_rx_age_ms(&s, 3000000) == -1);
     assert(!odji_rx_live(&s, 3000000));
+    assert(odji_rx_canvas_age_ms(&s, 3000000) == -1);
+    assert(odji_rx_elapsed_ms(2, 1) == -1);
+    assert(odji_rx_elapsed_ms(1, UINT64_MAX) == INT32_MAX);
     assert(odji_ap8_block(0, 0) == 0x180000);
     assert(odji_ap8_block(1, 0) == 0x20000);
     assert(odji_ap8_block(1, 1) == 0x10000);
@@ -48,6 +51,8 @@ int main(void)
     assert(odji_rx_max_gap_ms(&s, 7000000) == 2020);
     odji_rx_field(&s, 7010000, 5);
     assert(!odji_auto_advance(&s, 7010000));
+    assert(odji_rx_age_ms(&s, 7010000) == 0);
+    assert(odji_rx_canvas_age_ms(&s, 7010000) == 2030);
     odji_rx_published(&s, 7020000);
     assert(odji_rx_max_gap_ms(&s, 7030000) == 2040);
     assert(s.published == 201 && s.fields == 205);

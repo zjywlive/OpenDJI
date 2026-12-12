@@ -12,6 +12,9 @@ static u64 clock_us;
 static u32 command;
 static const char *menu_conf;
 static odji_canvas_shm_t canvas;
+static char status_text[2048];
+static int reject_canvas_close, canvas_renames;
+static const char *temperature;
 
 static s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
 {
@@ -23,16 +26,36 @@ static s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
         return 0;
     }
     if (nr == SYS_openat) {
-        assert(strstr((const char *)a1, "/analog.conf"));
-        return menu_conf ? 42 : -1;
+        const char *path = (const char *)a1;
+        if (strstr(path, "/analog.conf")) return menu_conf ? 42 : -1;
+        if (strstr(path, "/thermal_zone0/temp")) return temperature ? 45 : -1;
+        if (strstr(path, "/analog.status.tmp")) return 43;
+        if (strstr(path, "/sdr-canvas.bin.tmp")) return 44;
+        assert(strstr(path, "/sdr-canvas.bin"));
+        return -1; /* exercise the atomic fallback */
     }
-    if (nr == SYS_read && a0 == 42) {
-        size_t n = strlen(menu_conf);
+    if (nr == SYS_write && a0 == 43) {
+        assert(a2 < sizeof status_text);
+        memcpy(status_text, (const void *)a1, a2);
+        status_text[a2] = 0;
+        return a2;
+    }
+    if (nr == SYS_write && a0 == 44) return a2;
+    if (nr == SYS_close && a0 == 44) return reject_canvas_close ? -1 : 0;
+    if (nr == SYS_close && a0 == 43) return 0;
+    if (nr == SYS_renameat) {
+        if (strstr((const char *)a3, "/sdr-canvas.bin")) ++canvas_renames;
+        else assert(strstr((const char *)a3, "/analog.status"));
+        return 0;
+    }
+    if (nr == SYS_read && (a0 == 42 || a0 == 45)) {
+        const char *text = a0 == 42 ? menu_conf : temperature;
+        size_t n = strlen(text);
         assert(n <= a2);
-        memcpy((void *)a1, menu_conf, n);
+        memcpy((void *)a1, text, n);
         return n;
     }
-    if (nr == SYS_close && a0 == 42) return 0;
+    if (nr == SYS_close && (a0 == 42 || a0 == 45)) return 0;
     assert(nr == SYS_ioctl && a1 == USBDEVFS_BULK);
     struct usbdevfs_bulktransfer *bt = (struct usbdevfs_bulktransfer *)a2;
     if (bt->ep == EP_OUT) {
@@ -78,6 +101,60 @@ static int replay(int low, u32 bytes)
         if (!low) publish_fields(&v, g_demod.synced_fields);
     }
     return rc;
+}
+
+/* Keep field timing independent of storage errors. Exercise real serialization
+ * and the fallback writer, including errors deferred to close(). */
+static void save_status(const char *dir, u32 frame)
+{
+    write_analog_status(1, -55, frame, 1);
+    if (!dir) return;
+    char path[1024];
+    int length = snprintf(path, sizeof path, "%s/%02u.status", dir, frame);
+    assert(length > 0 && (size_t)length < sizeof path);
+    FILE *f = fopen(path, "wx");
+    assert(f);
+    int written = fputs(status_text, f);
+    int result = fclose(f);
+    assert(written >= 0 && !result);
+}
+
+static void test_canvas_outage(const char *dir)
+{
+    const struct video_view view = {5805, 0, 4, -55};
+    reset_video();
+    g_canvas_shm_mode = 0;
+    clock_us = 1000000;
+    reject_canvas_close = 1;
+    publish_fields(&view, 1);
+    assert(g_rx.fields == 1 && !g_rx.published && !canvas_renames);
+    save_status(dir, 1);
+    assert(!strstr(status_text, "temp_c="));
+    assert(strstr(status_text, "video_live=1\n") && strstr(status_text, "canvas_age_ms=-1\n"));
+    reject_canvas_close = 0;
+    clock_us += 20000;
+    publish_fields(&view, 1);
+    assert(g_rx.published == 1 && canvas_renames == 1);
+    temperature = "41300\n";
+    save_status(dir, 2);
+    assert(strstr(status_text, "temp_c=41\n"));
+    reject_canvas_close = 1;
+    clock_us += 250000;
+    publish_fields(&view, 1);
+    temperature = "unavailable";
+    save_status(dir, 3);
+    assert(!strstr(status_text, "temp_c="));
+    assert(strstr(status_text, "video_age_ms=0\n") && strstr(status_text, "canvas_age_ms=250\n"));
+    assert(strstr(status_text, "video_published=1\n") && strstr(status_text, "synced_fields=3\n"));
+    reject_canvas_close = 0;
+    clock_us += 20000;
+    publish_fields(&view, 1);
+    temperature = "40";
+    save_status(dir, 4);
+    assert(strstr(status_text, "temp_c=40\n"));
+    assert(strstr(status_text, "canvas_age_ms=0\n") && strstr(status_text, "max_gap_ms=270\n"));
+    assert(g_rx.fields == 4 && g_rx.published == 2 && canvas_renames == 2);
+    puts("Canvas close failure, stale publication and recovery: PASS");
 }
 
 static void test_strong_signal(void)
@@ -144,7 +221,8 @@ static void test_host16(FILE *fixture, int g3, int combine)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
+    test_canvas_outage(argc == 3 ? argv[2] : NULL);
     FILE *fixture = fopen(argv[1], "rb");
     assert(fixture);
     for (int g3 = 0; g3 <= 1; ++g3)

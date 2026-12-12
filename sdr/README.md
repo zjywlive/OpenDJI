@@ -73,7 +73,17 @@ field with no vertical sync does not qualify. `video_age_ms` is the age
 of the last synchronized field, or -1 before the first. `video_live` requires
 an age below 250 ms. The last published picture remains available during a
 dropout (`video_sticky`). `max_gap_ms` includes the current gap after a
-successful publication. A new tune or route resets the counters.
+successful publication. `canvas_age_ms` tracks the last successful video
+write separately, with -1 before the first publication. A new tune or route
+resets the counters. Missing or unreadable temperature data leaves `temp_c`
+out of the snapshot.
+
+For the streaming decoder, the first vertical sync after startup or an
+unknown or cross-field gap establishes the next field boundary. That partial
+field cannot trigger a live callback. A known short gap within the current
+field retains row placement. The legacy snapshot path retains its explicit
+line reset. TEST21 checks resumption after sparse PAL input, and the AP8
+tests verify callback timing after an NTSC sequence break at both rates.
 
 Run `sh sdr/test_receiver.sh` from the repository root for the host suite.
 `sh sdr/run_quality.sh` emits CSV for 24 deterministic PAL/NTSC scenes.
@@ -130,7 +140,7 @@ Each row records `route`, `antenna`, the daemon-reported `route_status`,
 the per-chain `ant_scan` RMS list (`0x04:123;0x08:98`) and a `match` flag that
 checks the reported route and antenna. Additional columns include the latency
 mode, synchronized field and canvas rates, video freshness, longest gap,
-selected lane, both quality estimates and switch count.
+selected lane, both quality estimates, switch count, field age and canvas age.
 
 Live evidence from 2026-12-08:
 

@@ -32,14 +32,19 @@ wired through `s2_sdr_daemon` (`analog.cmd` / `analog.status`); the
   On restart the daemon reads this preference from its IPC directory.
   A command-line `--latency` value overrides that startup preference.
 - **Signal details** and **Stats** show synchronized fields per second,
-  canvas publications per second, the age of the last synchronized field,
+  canvas publications per second, the ages of the last synchronized field
+  and successful canvas publication (`FIELD/CANVAS MS`, in that order),
   the longest canvas gap, antenna switches, selected or combined lane,
   and the two 0–100 quality estimates. The rates describe receiver work,
   not display FPS. The AP8 latency value here comes from the daemon.
-  LIVE requires a synchronized field less than 250 ms old. HOLD indicates
-  a retained picture, SYNC reports a composite signal without a confirmed
-  fresh field, and NO VIDEO means no lock or held picture. Missing metrics
-  are shown as dashes. Empty or expired status files (over two seconds)
+  LIVE requires `video_live=1` and both `video_age_ms` and `canvas_age_ms`
+  below 250 ms after adding the status file age. With fresh fields,
+  NO CANVAS means no successful publication yet (`canvas_age_ms=-1`),
+  and STALLED means the last publication is at least 250 ms old.
+  SYNC indicates signal lock alone or fresh fields with unknown publication
+  age, including older snapshots. HOLD indicates a retained picture and
+  NO VIDEO means no lock or held picture. Missing metrics appear as dashes.
+  Empty, future-dated or expired status files (over two seconds old)
   show NO DATA. Stale telemetry is hidden while the mode interlock retains
   its last known state. Old capture counts never imply successful decoding.
 - **DVR:** source, quality, reception log, record and gallery actions; the
@@ -272,3 +277,14 @@ The GUI is deliberately backend-agnostic; it never touches RF itself.
   (same as `overlay-panel`). UX patterns (blades, pending, trial, role-based
   themes) are inspired by fpvOS/Kestrel and AnalogAscention (both GPL-3.0) —
   ideas only, no code copied.
+
+### Preview a saved status file
+
+Run the host renderer from this directory. The last argument replaces the
+demo data with the snapshot as recorded. File age on the host does not
+affect the preview. A missing temperature is shown as a dash.
+
+```sh
+cc -O2 -I../.. test_analog_menu.c -lm -o test_analog_menu
+./test_analog_menu --render snapshot.ppm themes/ice/theme.json 1 2 1 2 sample.status
+```

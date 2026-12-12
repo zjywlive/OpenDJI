@@ -488,12 +488,19 @@ static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
 static s32 read_soc_temp_c(void)
 {
     char tmp[32];
-    if (read_sys_str("/sys/class/thermal/thermal_zone0/temp", tmp, sizeof(tmp)) == 0) {
-        s32 v = parse_dec(tmp);
-        if (v > 1000) v /= 1000;
-        if (v >= 0 && v <= 125) return v;
+    if (read_sys_str("/sys/class/thermal/thermal_zone0/temp", tmp, sizeof(tmp)) != 0)
+        return -1;
+    const char *p = tmp;
+    if (*p < '0' || *p > '9') return -1;
+    s32 value = 0;
+    while (*p >= '0' && *p <= '9') {
+        value = value * 10 + (*p++ - '0');
+        if (value > 125999) return -1;
     }
-    return 42;
+    while (*p == '\n' || *p == '\r') ++p;
+    if (*p) return -1;
+    if (value >= 1000) value /= 1000;
+    return value <= 125 ? value : -1;
 }
 
 /* ---- Atomic file writer ---- */
@@ -508,7 +515,8 @@ static int write_file_atomic(const char *tmp_path, const char *final_path, const
         if (n <= 0) { sys_close((int)fd); return -1; }
         off += (size_t)n;
     }
-    sys_close((int)fd);
+    /* Deferred file errors must not make a failed canvas appear current. */
+    if (sys_close((int)fd) != 0) return -1;
     return sys_rename(tmp_path, final_path) == 0 ? 0 : -1;
 }
 
@@ -1084,7 +1092,7 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "link=");      p = buf_u64(p, (u64)(link ? 1 : 0)); p = buf_str(p, "\n");
     p = buf_str(p, "armed=0\n");
     p = buf_str(p, "signal_db="); p = buf_s64(p, signal_db);           p = buf_str(p, "\n");
-    p = buf_str(p, "temp_c=");    p = buf_s64(p, tc);                  p = buf_str(p, "\n");
+    if (tc >= 0) { p = buf_str(p, "temp_c="); p = buf_s64(p, tc); p = buf_str(p, "\n"); }
     p = buf_str(p, "frames=");    p = buf_u64(p, frames);              p = buf_str(p, "\n");
     p = buf_str(p, "uptime_s=");  p = buf_u64(p, uptime_s);            p = buf_str(p, "\n");
     p = buf_str(p, "die=Sparrow2-USB3-5G\n");
@@ -1157,6 +1165,7 @@ static void write_analog_status(int link, s32 signal_db, u32 frames, u32 uptime_
     p = buf_str(p, "video_sticky="); p = buf_u64(p, g_rx.last_canvas_us != 0); p = buf_str(p, "\n");
     p = buf_str(p, "video_live="); p = buf_u64(p, odji_rx_live(&g_rx, now)); p = buf_str(p, "\n");
     p = buf_str(p, "video_age_ms="); p = buf_s64(p, odji_rx_age_ms(&g_rx, now)); p = buf_str(p, "\n");
+    p = buf_str(p, "canvas_age_ms="); p = buf_s64(p, odji_rx_canvas_age_ms(&g_rx, now)); p = buf_str(p, "\n");
     p = buf_str(p, "max_gap_ms="); p = buf_u64(p, odji_rx_max_gap_ms(&g_rx, now)); p = buf_str(p, "\n");
     p = buf_str(p, "synced_fields="); p = buf_u64(p, g_rx.fields); p = buf_str(p, "\n");
     p = buf_str(p, "video_published="); p = buf_u64(p, g_rx.published); p = buf_str(p, "\n");

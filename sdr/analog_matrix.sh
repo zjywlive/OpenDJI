@@ -65,7 +65,7 @@ if ! adb_sh "ps -A 2>/dev/null | grep -q '[s]2_sdr_daemon'"; then
     exit 1
 fi
 
-echo "route,antenna,route_status,ant_mode,ant_mask,ant_word,signal_db,frames,hsync,cvbs,ant_scan,match,latency,video_live,field_hz,canvas_hz,max_gap_ms,rx_lane,quality0,quality1,ant_switches" > "$OUT"
+echo "route,antenna,route_status,ant_mode,ant_mask,ant_word,signal_db,frames,hsync,cvbs,ant_scan,match,latency,video_live,field_hz,canvas_hz,max_gap_ms,rx_lane,quality0,quality1,ant_switches,video_age_ms,canvas_age_ms" > "$OUT"
 
 field() {
     # field <status-text> <key>
@@ -110,7 +110,7 @@ for r in $ROUTES; do
             match="no"
         fi
         metrics=""
-        for key in latency video_live field_hz canvas_hz max_gap_ms rx_lane quality0 quality1 ant_switches; do
+        for key in latency video_live field_hz canvas_hz max_gap_ms rx_lane quality0 quality1 ant_switches video_age_ms canvas_age_ms; do
             metrics="$metrics,$(field "$st" "$key")"
         done
         echo "$r,$a,$rs,$am,$mask,$word,$db,$fr,$hs,$cv,$scan,$match$metrics" >> "$OUT"

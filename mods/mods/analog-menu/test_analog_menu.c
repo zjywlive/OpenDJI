@@ -1,7 +1,7 @@
 /* Host test for the analog-menu logic + renderer (x86-64, no device).
  *
  *   ./test_analog_menu
- *   ./test_analog_menu --render OUT.ppm [theme.json] [blade 0-2] [tab] [mode 0|1] [page 0=menu,1=channel,2=stats,3=pending,4=right,5=nolink]
+ *   ./test_analog_menu --render OUT.ppm [theme.json] [blade 0-2] [tab] [mode 0|1] [page 0=menu,1=channel,2=stats,3=pending,4=right,5=nolink] [snapshot.status]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,19 +55,26 @@ static void preview(int argc, char **argv)
     s.freq_mhz = AM_BAND_FREQ[4][2];
     snprintf(s.theme, sizeof s.theme, "%s", t.name);
     am_status_defaults(&st);
-    st.link = 1;
-    st.signal_db = -58;
-    st.temp_c = 41;
-    st.frames = 12345;
-    am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nrecording=0\nuptime_s=3600\ndie=Sparrow2-USB3-5G\n"
-                    "video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=49\n"
-                    "video_age_ms=17\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
-                    "quality0=89\nquality1=74\nlatency=low\n", &st);
-    st.uptime_s = 3600;
-    snprintf(st.die, sizeof st.die, "Sparrow2-USB3-5G");
-    snprintf(st.air_model, sizeof st.air_model, "P1 AIR");
-    snprintf(st.air_sw, sizeof st.air_sw, "01.00.0800");
-    snprintf(st.scan_mask, sizeof st.scan_mask, "000000ff0f000000000000");
+    if (argc > 8) {
+        /* Preview the snapshot at the instant it was saved. Never merge
+         * the demo values into a user-provided recording. */
+        FILE *f = fopen(argv[8], "rb");
+        if (!f) { perror(argv[8]); exit(2); }
+        char data[2048];
+        size_t len = fread(data, 1, sizeof data, f);
+        int valid = len && len < sizeof data && !ferror(f) && !memchr(data, 0, len);
+        fclose(f);
+        if (!valid) { fprintf(stderr, "invalid status snapshot\n"); exit(2); }
+        data[len] = 0;
+        am_apply_status(&st, data, 0);
+    } else {
+        am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nframes=12345\nrecording=0\nuptime_s=3600\n"
+                        "die=Sparrow2-USB3-5G\nair_model=P1 AIR\nair_sw=01.00.0800\n"
+                        "scan_mask=000000ff0f000000000000\n"
+                        "video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=49\n"
+                        "video_age_ms=17\ncanvas_age_ms=21\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
+                        "quality0=89\nquality1=74\nlatency=low\n", &st);
+    }
     init_ui(&ui);
     ui.blade = am_clampi(blade, 0, 2);
     ui.tab[ui.blade] = am_clampi(tab, 0, am_tab_count(ui.blade) - 1);
@@ -220,18 +227,38 @@ static void test_receiver(void)
     am_status_parse("cvbs=1\nvideo_live=1\n", &st);
     CHECK(!strcmp(am_video_state(&st), "SYNC"), "old live flag alone is not proof of freshness");
     am_status_parse("video_live=1\nvideo_sticky=1\ncvbs=1\nfield_hz=50\ncanvas_hz=48\n"
-                    "video_age_ms=17\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
+                    "video_age_ms=17\ncanvas_age_ms=21\nmax_gap_ms=62\nant_switches=3\nrx_lane=2\n"
                     "quality0=89\nquality1=74\nlatency=low\n", &st);
     CHECK(!strcmp(am_video_state(&st), "LIVE") && st.rx.field_hz == 50 &&
           st.rx.canvas_hz == 48 && st.rx.max_gap_ms == 62 && st.rx.ant_switches == 3 &&
           st.rx.lane == 2 && st.rx.quality0 == 89 && st.rx.quality1 == 74 &&
           st.rx.low_latency == 1, "live receiver metrics");
-    am_status_parse("link=1\nsignal_db=-58\ntemp_c=41\nrecording=1\n"
-                    "video_live=1\nvideo_sticky=1\nvideo_age_ms=17\n", &st);
+    am_status_parse("video_live=1\nvideo_age_ms=5\ncanvas_hz=50\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "SYNC"), "old snapshot cannot prove canvas freshness");
+    am_apply_status(&st, "video_live=1\nvideo_age_ms=5\ncanvas_age_ms=-1\r\n", 50);
+    CHECK(!strcmp(am_video_state(&st), "NO CANVAS"), "fresh field before first publication");
+    am_status_parse("video_live=1\nvideo_age_ms=5\ncanvas_age_ms=2147483648\n", &st);
+    CHECK(!strcmp(am_video_state(&st), "SYNC"), "invalid canvas age is unknown");
+    const char *snapshot = "video_live=1\nvideo_sticky=1\nvideo_age_ms=5\ncanvas_age_ms=249\n";
+    am_apply_status(&st, snapshot, 0);
+    CHECK(!strcmp(am_video_state(&st), "LIVE"), "both ages below threshold");
+    am_apply_status(&st, snapshot, 1);
+    am_apply_status(&st, snapshot, 1);
+    CHECK(!strcmp(am_video_state(&st), "STALLED") && st.rx.age_ms == 6 &&
+          st.rx.canvas_age_ms == 250, "canvas expires while fields are still fresh");
+    am_apply_status(&st, "video_live=1\nvideo_age_ms=2147483646\ncanvas_age_ms=2147483647\n", 2000);
+    CHECK(st.rx.age_ms == INT32_MAX && st.rx.canvas_age_ms == INT32_MAX,
+          "aging both counters saturates without wrapping");
+    struct timespec now = {100, 100000000};
+    CHECK(am_status_elapsed(now, (struct timespec){99, 850000000}) == 250 &&
+          am_status_elapsed(now, (struct timespec){100, 100000001}) < 0 &&
+          am_status_elapsed(now, (struct timespec){-2147483647, 0}) < 0,
+          "mtime across seconds, future timestamp and very old status");
+    am_apply_status(&st, "link=1\nsignal_db=-58\ntemp_c=41\nrecording=1\n"
+                    "video_live=1\nvideo_sticky=1\nvideo_age_ms=17\ncanvas_age_ms=0\n", 233);
     CHECK(st.fresh == (AM_LINK | AM_SIGNAL | AM_TEMP | AM_RECORDING), "only reported metrics visible");
-    am_age_rx(&st, 233);
     CHECK(!strcmp(am_video_state(&st), "HOLD"), "stale picture enters hold");
-    am_age_rx(&st, 3000);
+    am_apply_status(&st, "link=0\narmed=0\n", 3000);
     CHECK(!st.fresh && st.armed && st.link, "hide expired readings without clearing interlock");
     CHECK(!strcmp(am_video_state(&st), "NO DATA") && st.rx.canvas_hz < 0,
           "expired status clears receiver metrics");
@@ -832,6 +859,20 @@ int main(int argc, char **argv)
         ui.mods_page = 1;
         am_draw(fb, AM_FRAME_W, &t, &s, &st, &ui, NULL, 1000);
         CHECK(1, "channel + stats + mods draw");
+        /* Render the widest age pair on the minimum 640 x 400 panel. */
+        memset(fb, 0, (size_t)AM_FRAME_W * AM_FRAME_H * 4);
+        am_status_parse("video_age_ms=2147483647\ncanvas_age_ms=2147483647\n", &st);
+        am_draw_stats(fb, AM_FRAME_W, &t, &s, &st, 50, 150, 640, 400 - 130);
+        int field_ink = 0, canvas_ink = 0, overflow = 0;
+        for (int y = 150; y < 420; y++) {
+            for (int x = 0; x < AM_FRAME_W; x++) {
+                if (!fb[y * AM_FRAME_W + x]) continue;
+                if (x < 50 || x >= 690 || y >= 420 - 116) overflow++;
+                if (y >= 218 && y < 225 && x >= 520 && x < 580) field_ink++;
+                if (y >= 218 && y < 225 && x >= 598 && x < 658) canvas_ink++;
+            }
+        }
+        CHECK(field_ink && canvas_ink && !overflow, "both ages fit above the small panel signal strip");
         free(fb);
     }
 

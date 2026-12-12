@@ -36,6 +36,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <errno.h>
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
@@ -136,8 +137,9 @@ typedef struct {
 
 /* A missing receiver metric is -1. Do not infer video from RF power or
  * from the legacy frames counter, which also counts non-video updates. */
+enum { AM_CANVAS_NEVER = -2 }; /* distinguish explicit -1 on the wire from missing */
 typedef struct {
-    int live, sticky, cvbs, field_hz, canvas_hz, age_ms, max_gap_ms;
+    int live, sticky, cvbs, field_hz, canvas_hz, age_ms, canvas_age_ms, max_gap_ms;
     int ant_switches, lane, quality0, quality1, low_latency;
 } am_rx_metrics_t;
 
@@ -744,8 +746,9 @@ static int am_metric(const char *text, const char *key, int max)
     const char *p = am_find_key(text, key);
     if (!p || *p < '0' || *p > '9') return -1;
     char *end;
+    errno = 0;
     long v = strtol(p, &end, 10);
-    if ((*end && *end != '\n' && *end != '\r') || v < 0 || v > max) return -1;
+    if (errno == ERANGE || (*end && *end != '\n' && *end != '\r') || v < 0 || v > max) return -1;
     return (int)v;
 }
 
@@ -753,6 +756,9 @@ static am_rx_metrics_t am_rx_parse(const char *text)
 {
     char latency[16] = "";
     am_get_str(text, "latency", latency, sizeof latency);
+    const char *canvas = am_find_key(text, "canvas_age_ms");
+    int never = canvas && !strncmp(canvas, "-1", 2) &&
+                (!canvas[2] || canvas[2] == '\n' || canvas[2] == '\r');
     return (am_rx_metrics_t){
         .live = am_metric(text, "video_live", 1),
         .sticky = am_metric(text, "video_sticky", 1),
@@ -760,6 +766,7 @@ static am_rx_metrics_t am_rx_parse(const char *text)
         .field_hz = am_metric(text, "field_hz", 1000),
         .canvas_hz = am_metric(text, "canvas_hz", 1000),
         .age_ms = am_metric(text, "video_age_ms", INT32_MAX),
+        .canvas_age_ms = never ? AM_CANVAS_NEVER : am_metric(text, "canvas_age_ms", INT32_MAX),
         .max_gap_ms = am_metric(text, "max_gap_ms", INT32_MAX),
         .ant_switches = am_metric(text, "ant_switches", INT32_MAX),
         .lane = am_metric(text, "rx_lane", 2),
@@ -769,20 +776,30 @@ static am_rx_metrics_t am_rx_parse(const char *text)
     };
 }
 
-/* Re-reading a status file must not reset the age of the last video. */
-static void am_age_rx(am_status_t *st, long elapsed_ms)
+/* Bound the seconds before converting to milliseconds, even for old files. */
+static long am_status_elapsed(struct timespec now, struct timespec modified)
 {
-    if (elapsed_ms < 0 || elapsed_ms > 2000) {
-        st->rx = am_rx_parse("");
-        st->fresh = 0;
-    } else if (st->rx.age_ms >= 0 && st->rx.age_ms <= INT32_MAX - elapsed_ms)
-        st->rx.age_ms += (int)elapsed_ms;
+    if (now.tv_sec < modified.tv_sec) return -1;
+    uint64_t sec = (uint64_t)now.tv_sec - (uint64_t)modified.tv_sec;
+    if (sec > 2) return -1;
+    int64_t ns = (int64_t)sec * 1000000000 + now.tv_nsec - modified.tv_nsec;
+    return ns < 0 || ns > 2000000000 ? -1 : (long)(ns / 1000000);
+}
+
+static int am_add_age(int age, long elapsed_ms)
+{
+    if (age < 0) return age;
+    return age > INT32_MAX - elapsed_ms ? INT32_MAX : age + (int)elapsed_ms;
 }
 
 static const char *am_video_state(const am_status_t *st)
 {
     const am_rx_metrics_t *rx = &st->rx;
-    if (rx->live == 1 && rx->age_ms >= 0 && rx->age_ms < 250) return "LIVE";
+    if (rx->live == 1 && rx->age_ms >= 0 && rx->age_ms < 250) {
+        if (rx->canvas_age_ms == AM_CANVAS_NEVER) return "NO CANVAS";
+        if (rx->canvas_age_ms < 0) return "SYNC";
+        return rx->canvas_age_ms < 250 ? "LIVE" : "STALLED";
+    }
     if (rx->sticky == 1 && rx->age_ms >= 0) return "HOLD";
     if (rx->cvbs == 1) return "SYNC";
     return rx->live == 0 || rx->cvbs == 0 ? "NO VIDEO" : "NO DATA";
@@ -826,6 +843,20 @@ void am_status_parse(const char *text, am_status_t *st)
     if (!any && !n.fresh) return;   /* empty or unreadable: keep the previous values */
     n.signal_db = am_clampi(n.signal_db, -120, 0);
     *st = n;
+}
+
+/* Reject expired files before merging flags. Always age the original
+ * snapshot so polling the same file cannot double-count elapsed time. */
+static void am_apply_status(am_status_t *st, const char *text, long elapsed_ms)
+{
+    if (elapsed_ms < 0 || elapsed_ms > 2000) {
+        st->rx = am_rx_parse("");
+        st->fresh = 0;
+        return;
+    }
+    am_status_parse(text, st);
+    st->rx.age_ms = am_add_age(st->rx.age_ms, elapsed_ms);
+    st->rx.canvas_age_ms = am_add_age(st->rx.canvas_age_ms, elapsed_ms);
 }
 
 /* --------------------------------------------------------------- mods --- */
@@ -1349,14 +1380,15 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
 {
     char buf[96];
     am_rect(fb, stride, x, y, w, 1, t->line);
-    if (!(st->fresh & AM_LINK) || !(st->fresh & AM_TEMP) ||
-        (st->link && !(st->fresh & AM_SIGNAL))) {
+    if (!(st->fresh & AM_LINK) || (st->link && !(st->fresh & AM_SIGNAL))) {
         am_text(fb, stride, x + 4, y + 8, "NO DATA", t->font_scale, t->quiet);
         return;
     }
+    const char *radio = (st->fresh & AM_RADIO) ? st->die : "-";
+    char temp[16] = "-";
+    if (st->fresh & AM_TEMP) snprintf(temp, sizeof temp, "%d C", st->temp_c);
     if (!st->link) {
-        snprintf(buf, sizeof buf, "NO LINK   RADIO %s   TEMP %d C",
-                 (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
+        snprintf(buf, sizeof buf, "NO LINK   RADIO %s   TEMP %s", radio, temp);
         int sc = am_fit_scale(buf, t->font_scale, w - 8);
         am_text(fb, stride, x + 4, y + 8, "NO LINK", sc, t->accent);
         am_text(fb, stride, x + 4 + am_text_w("NO LINK   ", sc), y + 8,
@@ -1364,11 +1396,10 @@ static void am_draw_signal_strip(uint32_t *fb, int stride, const am_theme_t *t,
         return;
     }
     if (s->signal_readout == 0)
-        snprintf(buf, sizeof buf, "LINK %s   RADIO %s   TEMP %d C",
-                 "UP", (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
+        snprintf(buf, sizeof buf, "LINK UP   RADIO %s   TEMP %s", radio, temp);
     else
-        snprintf(buf, sizeof buf, "LINK %s   SIGNAL %d DB   RADIO %s   TEMP %d C",
-                 "UP", st->signal_db, (st->fresh & AM_RADIO) ? st->die : "-", st->temp_c);
+        snprintf(buf, sizeof buf, "LINK UP   SIGNAL %d DB   RADIO %s   TEMP %s",
+                 st->signal_db, radio, temp);
     /* leave room on the right for the REC marker and the signal bars */
     int ssc = am_fit_scale(buf, t->font_scale,
                            w - 100 - am_text_w("REC", t->font_scale));
@@ -1449,14 +1480,14 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
 {
     const am_rx_metrics_t *rx = &st->rx;
     const char *labels[] = {"LINK", "SIGNAL", "RADIO", "TEMP", "UPTIME", "MODE", "DVR", "AP8 LATENCY"};
-    const char *metrics[] = {"VIDEO", "FIELDS/S", "CANVAS/S", "AGE MS", "MAX GAP MS", "RX LANE", "QUALITY 0/1", "SWITCHES"};
+    const char *metrics[] = {"VIDEO", "FIELDS/S", "CANVAS/S", "FIELD/CANVAS MS", "MAX GAP MS", "RX LANE", "QUALITY 0/1", "SWITCHES"};
     const unsigned need[] = {AM_LINK, AM_LINK | AM_SIGNAL, AM_RADIO, AM_TEMP, AM_UPTIME, 0, AM_RECORDING, 0};
-    const int values[] = {-1, rx->field_hz, rx->canvas_hz, rx->age_ms, rx->max_gap_ms, rx->lane, -1, rx->ant_switches};
+    const int values[] = {-1, rx->field_hz, rx->canvas_hz, -1, rx->max_gap_ms, rx->lane, -1, rx->ant_switches};
     int slot = (h - 124) / 9;  /* protect the signal strip and footer */
     if (slot < 9 || w < 640) return;
     int sc = am_clampi((slot - 4) / 7, 1, t->font_scale);
     int col = (w - 96) / 2, top = y + slot / 4;
-    am_text(fb, stride, x + 32, top, "LIVE STATS", sc + (slot >= 32), t->text);
+    am_text(fb, stride, x + 32, top, "STATS", sc + (slot >= 32), t->text);
     am_text(fb, stride, x + w / 2 + 16, top, "RECEIVER", sc + (slot >= 32), t->text);
     am_rect(fb, stride, x + w / 2, y + 4, 1, 9 * slot, t->line);
     for (int i = 0; i < 8; i++) {
@@ -1479,10 +1510,12 @@ static void am_draw_stats(uint32_t *fb, int stride, const am_theme_t *t,
         am_stats_pair(fb, stride, t, x + 32, ry, col, sc, labels[i], buf, t->data);
         if (i == 0) snprintf(buf, sizeof buf, "%s", am_video_state(st));
         else if (i == 5 && rx->lane == 2) snprintf(buf, sizeof buf, "COMBINED");
-        else if (i == 6) {
+        else if (i == 3 || i == 6) {
+            int first = i == 3 ? rx->age_ms : rx->quality0;
+            int second = i == 3 ? rx->canvas_age_ms : rx->quality1;
             char a[12] = "-", b[12] = "-";
-            if (rx->quality0 >= 0) snprintf(a, sizeof a, "%d", rx->quality0);
-            if (rx->quality1 >= 0) snprintf(b, sizeof b, "%d", rx->quality1);
+            if (first >= 0) snprintf(a, sizeof a, "%d", first);
+            if (second >= 0) snprintf(b, sizeof b, "%d", second);
             snprintf(buf, sizeof buf, "%s / %s", a, b);
         } else if (values[i] >= 0) snprintf(buf, sizeof buf, "%d", values[i]);
         else snprintf(buf, sizeof buf, "-");
@@ -2594,19 +2627,16 @@ static void am_refresh_status(void)
      * payload and timestamp so an old snapshot cannot borrow a new mtime. */
     FILE *fp = fopen(AM_STATUS, "rb");
     if (!fp) {
-        am_age_rx(&g_st, -1);
+        am_apply_status(&g_st, "", -1);
         return;
     }
     size_t n = fread(buf, 1, sizeof buf - 1, fp);
     int valid = !ferror(fp) && feof(fp) && fstat(fileno(fp), &info) == 0;
     fclose(fp);
     buf[n] = 0;
-    am_status_parse(buf, &g_st);
-    if (!valid || clock_gettime(CLOCK_REALTIME, &now))
-        am_age_rx(&g_st, -1);
-    else
-        am_age_rx(&g_st, (now.tv_sec - info.st_mtim.tv_sec) * 1000L +
-                         (now.tv_nsec - info.st_mtim.tv_nsec) / 1000000L);
+    long elapsed = valid && !clock_gettime(CLOCK_REALTIME, &now)
+                 ? am_status_elapsed(now, info.st_mtim) : -1;
+    am_apply_status(&g_st, buf, elapsed);
 }
 
 /* Write-then-rename: a kill mid-write must never leave a truncated file. */

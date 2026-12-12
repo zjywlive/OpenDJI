@@ -6,13 +6,16 @@ from pathlib import Path
 import re
 from statistics import median
 
+STALE_MS = 250
 UINT = (0, 2**32 - 1)
 LIMITS = dict.fromkeys(("uptime_s", "canvas_hz", "field_hz", "synced_fields",
                         "video_published", "ant_switches"), UINT)
 LIMITS.update(video_live=(0, 1), video_sticky=(0, 1), video_age_ms=(-1, 2**31 - 1),
-              max_gap_ms=(0, 2**31 - 1), quality0=(-1, 100), quality1=(-1, 100),
-              rx_lane=(-1, 2))
-STATES = ("有同步", "疑似冻结", "无同步数据", "信息不足")
+              canvas_age_ms=(-1, 2**31 - 1), max_gap_ms=(0, 2**31 - 1),
+              quality0=(-1, 100), quality1=(-1, 100), rx_lane=(-1, 2))
+STATES = ("有同步 · 画布未知", "失同步 · 有历史画布", "无同步数据", "信息不足",
+          "有同步 · 画布停更", "有同步 · 待首帧", "有同步 · 画布新鲜", "失同步 · 画布未知")
+COUNTERS = ("uptime_s", "synced_fields", "video_published", "ant_switches")
 DASH = "—"
 
 
@@ -36,9 +39,13 @@ def parse(text):
         raise ValueError("没有可识别的接收指标，请检查快照版本")
     age = data.get("video_age_ms")
     if age is not None:
-        live = int(0 <= age < 250)
+        live = int(0 <= age < STALE_MS)
         if data.setdefault("video_live", live) != live:
             raise ValueError("video_live 与 video_age_ms 不一致")
+    if "canvas_age_ms" in data:
+        sticky = int(data["canvas_age_ms"] >= 0)
+        if data.setdefault("video_sticky", sticky) != sticky:
+            raise ValueError("video_sticky 与 canvas_age_ms 不一致")
     return data
 
 
@@ -64,27 +71,65 @@ def read_samples(path, order):
 
 def state(data):
     if data.get("video_live") == 1:
-        return 0
+        age = data.get("canvas_age_ms")
+        if age is None:
+            return 0
+        if age == -1:
+            return 5
+        return 4 if age >= STALE_MS else 6
     if data.get("video_live") == 0:
         if data.get("video_sticky") == 1:
             return 1
+        if data.get("video_age_ms", -1) >= STALE_MS and "video_sticky" not in data:
+            return 7
         if data.get("video_sticky") == 0 or data.get("video_age_ms") == -1:
             return 2
     return 3
 
 
+def events(samples):
+    """Compare adjacent observations only, keeping counter baselines across missing keys."""
+    counters = {}
+    seen_sync = False
+    prev = {}
+    for name, data in samples:
+        reset = any(data[k] < counters[k] for k in COUNTERS if k in counters and k in data)
+        if ((prev.get("video_age_ms", -1) >= 0 and data.get("video_age_ms") == -1)
+                or (prev.get("video_sticky") == 1 and data.get("video_sticky") == 0)):
+            reset = True
+        if reset:
+            seen_sync = False
+            counters.clear()
+            yield name, "计数回退", "按新会话处理，请核对快照顺序"
+        else:
+            sync = prev.get("video_live"), data.get("video_live")
+            if sync == (1, 0):
+                yield name, "掉线", "未再观测到有效同步场"
+            elif sync == (0, 1) and seen_sync:
+                yield name, "同步恢复", "重新观测到同步场"
+            before, now = prev.get("canvas_age_ms", -1), data.get("canvas_age_ms", -1)
+            if 0 <= before < STALE_MS <= now and sync[1] == 1:
+                yield name, "画布停更", f"仍有同步，画布已 {now} 毫秒未更新"
+            elif before >= STALE_MS and 0 <= now < STALE_MS:
+                yield name, "画布恢复", f"最近一次发布距快照 {now} 毫秒"
+        counters.update({k: data[k] for k in COUNTERS if k in data})
+        seen_sync = (seen_sync or data.get("video_live") == 1 or data.get("video_age_ms", -1) >= 0
+                     or data.get("synced_fields", 0) > 0 or data.get("video_sticky") == 1)
+        prev = data
+
+
 def demo():
     keys = ("uptime_s canvas_hz field_hz video_published synced_fields "
-            "quality0 quality1 rx_lane ant_switches video_age_ms max_gap_ms video_sticky")
+            "quality0 quality1 rx_lane ant_switches video_age_ms max_gap_ms video_sticky canvas_age_ms")
     rows = [
-        (0, 0, 0, 0, 0, -1, -1, -1, 0, -1, 0, 0),
-        (1, 23, 46, 23, 46, 82, 54, 0, 0, 9, 54, 1),
-        (2, 25, 50, 48, 96, 85, 61, 0, 0, 5, 54, 1),
-        (3, 24, 49, 72, 145, 47, 73, 1, 1, 12, 65, 1),
-        (4, 14, 28, 86, 173, 22, 18, 1, 1, 430, 451, 1),
-        (5, 0, 0, 86, 173, 17, 15, 1, 1, 1430, 1451, 1),
-        (6, 19, 38, 105, 211, 78, 39, 0, 2, 15, 1690, 1),
-        (7, 25, 50, 130, 261, 81, 45, 0, 2, 6, 1690, 1),
+        (0, 0, 0, 0, 0, -1, -1, -1, 0, -1, 0, 0, -1),
+        (1, 23, 46, 23, 46, 82, 54, 0, 0, 9, 54, 1, 20),
+        (2, 25, 50, 48, 96, 85, 61, 0, 0, 5, 54, 1, 12),
+        (3, 10, 49, 58, 145, 47, 73, 1, 1, 12, 586, 1, 586),
+        (4, 0, 28, 58, 173, 22, 18, 1, 1, 430, 1586, 1, 1586),
+        (5, 0, 0, 58, 173, 17, 15, 1, 1, 1430, 2586, 1, 2586),
+        (6, 19, 38, 77, 211, 78, 39, 0, 2, 15, 2690, 1, 18),
+        (7, 25, 50, 102, 261, 81, 45, 0, 2, 6, 2690, 1, 9),
     ]
     return [(f"示例-{i:02}.status", parse("\n".join(f"{k}={v}" for k, v in zip(keys.split(), row))))
             for i, row in enumerate(rows, 1)]
@@ -103,8 +148,8 @@ article{padding:14px}b{display:block;font-size:25px;line-height:1.35}
 .box{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}
 th,td{padding:10px 12px;border-bottom:1px solid #edf0f3;text-align:right}
 th{font-weight:500;background:#e9eff2}td:first-child,th:first-child{text-align:left}
-.s0{color:#076456;background:#e0f5ed}.s1{color:#933210;background:#ffebd7}
-.s2,.s3{color:#485b70;background:#e9eef7}
+.s6{color:#076456;background:#e0f5ed}.s1,.s4,.s7{color:#933210;background:#ffebd7}
+.s0,.s2,.s3,.s5{color:#485b70;background:#e9eef7}
 span{padding:4px 8px;border-radius:5px}tr:hover{background:#f3f8f8}
 meter{width:42px;margin-right:6px;vertical-align:middle}p{margin:6px 0}footer{margin-top:24px}
 @media print{main{padding:0}th,td{padding:4px}table{font-size:10px}.box{overflow:visible}}
@@ -112,7 +157,16 @@ meter{width:42px;margin-right:6px;vertical-align:middle}p{margin:6px 0}footer{ma
 
 
 def render(samples, source):
-    states = Counter(state(d) for _, d in samples)
+    live = sum(d.get("video_live") == 1 for _, d in samples)
+    missing = sum("canvas_age_ms" not in d for _, d in samples)
+    stalled = sum(state(d) == 4 for _, d in samples)
+    changes = list(events(samples))
+    counts = Counter(kind for _, kind, _ in changes)
+    event_rows = "".join(f"<tr><td>{escape(name)}</td><td>{kind}</td><td>{detail}</td></tr>"
+                         for name, kind, detail in changes)
+    event_table = ('<div class="box" tabindex="0"><table><thead><tr><th>观测快照</th>'
+                   f'<th>事件</th><th>说明</th></tr></thead><tbody>{event_rows}</tbody></table></div>'
+                   if changes else "<p>未观测到可判定的状态变化。</p>")
 
     def midpoint(key):
         values = [d[key] for _, d in samples if key in d]
@@ -127,8 +181,8 @@ def render(samples, source):
     cards = [("画布更新中位数", midpoint("canvas_hz"), "Hz"),
              ("同步场中位数", midpoint("field_hz"), "场 / 秒"),
              ("最长画布间隔", gap, "毫秒 · 会话记录"),
-             ("疑似冻结", states[1], "份快照"),
-             ("无同步数据", states[2], "份快照"),
+             ("有同步但画布停更", stalled if missing < len(samples) else DASH, "份快照"),
+             ("掉线 / 同步恢复", f'{counts["掉线"]} / {counts["同步恢复"]}', "次观测变化"),
              ("天线切换", samples[-1][1].get("ant_switches", DASH), "末份会话累计次数")]
     summary = "".join(f"<article>{label}<b>{v}</b><small>{unit}</small></article>"
                       for label, v, unit in cards)
@@ -137,25 +191,30 @@ def render(samples, source):
         s = state(d)
         lane = {0: "0", 1: "1", 2: "合并"}.get(d.get("rx_lane"), DASH)
         age = d.get("video_age_ms", -1)
+        canvas = d.get("canvas_age_ms", -1)
         cells = [escape(name), d.get("uptime_s", DASH), f'<span class="s{s}">{STATES[s]}</span>',
                  d.get("canvas_hz", DASH), d.get("field_hz", DASH), age if age >= 0 else DASH,
-                 score(d.get("quality0", -1)), score(d.get("quality1", -1)), lane,
+                 canvas if canvas >= 0 else DASH, score(d.get("quality0", -1)),
+                 score(d.get("quality1", -1)), lane,
                  d.get("ant_switches", DASH), d.get("video_published", DASH),
                  d.get("synced_fields", DASH)]
         rows.append("<tr>" + "".join(f"<td>{v}</td>" for v in cells) + "</tr>")
-    titles = ("快照", "运行 s", "接收状态", "画布 Hz", "场 / 秒", "场龄 ms", "评分 0",
+    titles = ("快照", "运行 s", "接收状态", "画布 Hz", "场 / 秒", "场龄 ms", "画布龄 ms", "评分 0",
               "评分 1", "通道", "切换", "画布累计", "场累计")
     heads = "".join(f'<th scope="col">{t}</th>' for t in titles)
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenDJI · 接收质量报告</title><style>{STYLE}</style>
 <main><header><small>OpenDJI　/　ANALOG RX</small><h1>接收质量报告</h1>
-<mark>{escape(source)}</mark>　{len(samples)} 份快照 · 有同步 {states[0]} 份 · 信息不足 {states[3]} 份</header>
+<mark>{escape(source)}</mark>　{len(samples)} 份快照 · 有同步 {live} 份 · 缺画布龄 {missing} 份</header>
 <section>{summary}</section>
+<h2>观测事件</h2>
+<p>仅比较相邻快照。首份快照不计事件，计数回退时分段。快照间隔无法代表停顿时长。</p>
+{event_table}
 <h2>逐份记录</h2>
 <div class="box" tabindex="0"><table><thead><tr>{heads}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <footer><h2>如何解读</h2>
-<p>场龄指最近同步场距快照的时间。小于 250 毫秒为有同步。失同步且曾发布画布时标为疑似冻结，未发布时标为无同步数据。快照无法确认屏幕是否卡顿。</p>
+<p>场龄和画布龄分别表示距最近同步场和成功发布的时间。达到 {STALE_MS} 毫秒即过期。有同步且画布过期时标为停更。旧快照缺画布龄，无法判断画布是否停更。快照无法确认屏幕是否卡顿。</p>
 <p>画布与同步场分别统计成功发布和同步事件。速率按快照取中位数，启动时可能为零。最长间隔含会话历史。累计值可能随接收重置，切换包括自动轮换和通道切换。</p>
 <p>双路评分为 0–100 的短窗调制质量估计，不能换算成信噪比。横线表示缺失或无有效读数。快照数量不代表持续时间，无法据此测得端到端延迟。</p></footer></main></html>
 """

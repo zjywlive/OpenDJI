@@ -63,11 +63,21 @@ static inline int odji_rx_live(const odji_rx_state *s, uint64_t now)
     return s->last_field_us && now - s->last_field_us < 250000u;
 }
 
+static inline int odji_rx_elapsed_ms(uint64_t last, uint64_t now)
+{
+    if (!last || now < last) return -1;
+    uint64_t ms = (now - last) / 1000u;
+    return ms > INT32_MAX ? INT32_MAX : (int)ms;
+}
+
 static inline int odji_rx_age_ms(const odji_rx_state *s, uint64_t now)
 {
-    if (!s->last_field_us) return -1;
-    uint64_t ms = (now - s->last_field_us) / 1000u;
-    return ms > INT32_MAX ? INT32_MAX : (int)ms;
+    return odji_rx_elapsed_ms(s->last_field_us, now);
+}
+
+static inline int odji_rx_canvas_age_ms(const odji_rx_state *s, uint64_t now)
+{
+    return odji_rx_elapsed_ms(s->last_canvas_us, now);
 }
 
 static inline uint32_t odji_rx_max_gap_ms(const odji_rx_state *s, uint64_t now)
