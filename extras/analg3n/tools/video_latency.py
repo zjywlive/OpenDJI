@@ -18,13 +18,16 @@ import numpy as np
 
 W, H = 270, 480
 
-def decode(path):
-    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-map', '0:v:0', '-vf', f'scale={W}:{H}', '-pix_fmt', 'rgb24',
-                          '-f', 'rawvideo', '-fps_mode', 'passthrough', '-'], capture_output=True, check=True).stdout
-    v = np.frombuffer(raw, np.uint8).reshape(-1, H, W, 3)
+BLOCK_FRAMES = 8
+
+
+def timestamps(path):
     pts = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
                           '-of', 'csv=p=0', path], capture_output=True, text=True, check=True).stdout
-    t = np.array([float(l.strip(',')) for l in pts.split() if l.strip(',')])
+    try:
+        t = np.array([float(l.strip(',')) for l in pts.split() if l.strip(',')])
+    except ValueError as exc:
+        raise ValueError("invalid frame timestamps") from exc
     # slow-motion clips play back slower than they were shot (Samsung: com.android.capture.fps=240 in a 30 fps
     # stream): scale the timestamps back to real time
     tags = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=com.android.capture.fps:stream=r_frame_rate',
@@ -37,7 +40,57 @@ def decode(path):
     if cap > play > 0:
         print(f"slow motion: shot at {cap:.0f} fps, plays at {play:.0f} fps -> timestamps x{play / cap:.4f}", file=sys.stderr)
         t = t * (play / cap)
-    return v, t
+    return t
+
+
+def read_signals(stream, count, mode, lens_box, pc_box):
+    px0, px1, py0, py1 = pc_box
+    x0, x1, y0, y1 = lens_box
+    pixels = (x1 - x0) * (y1 - y0)
+    pc = np.empty(count, np.float32)
+    lens = np.empty(count if mode == 'full' else (count, pixels), np.float32)
+    block = np.empty((min(count, BLOCK_FRAMES), H, W, 3), np.uint8)
+    for start in range(0, count, BLOCK_FRAMES):
+        v = block[:count - start]
+        pending = memoryview(v).cast('B')
+        while pending:
+            n = stream.readinto(pending)
+            if not n:
+                raise ValueError("incomplete RGB frame or fewer frames than timestamps")
+            pending = pending[n:]
+        dest = slice(start, start + len(v))
+        top = v[:, py0:py1, px0:px1].astype(np.float32)
+        pc[dest] = (top[..., 1] - (top[..., 0] + top[..., 2]) / 2).mean((1, 2))
+        roi = v[:, y0:y1, x0:x1].astype(np.float32).mean(3).reshape(len(v), -1)
+        if mode == 'full':
+            # Keep ceil(6%) and the original ascending float32 summation order.
+            first = -pixels * 6 // 100
+            roi.partition(first, axis=1)
+            brightest = roi[:, first:]
+            brightest.sort(axis=1)
+            lens[dest] = brightest.mean(1)
+        else:
+            lens[dest] = roi
+    if stream.read(1):
+        raise ValueError("extra RGB data beyond frame timestamps")
+    return pc, lens
+
+
+def decode(path, mode, lens_box, pc_box):
+    t = timestamps(path)
+    if len(t) < 2 or not np.isfinite(t).all() or not (np.diff(t) > 0).all():
+        raise ValueError("need at least two frames with finite, increasing timestamps")
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-i', path, '-map', '0:v:0',
+           '-vf', f'scale={W}:{H}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-fps_mode', 'passthrough', '-']
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        try:
+            pc, lens = read_signals(proc.stdout, len(t), mode, lens_box, pc_box)
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+        finally:
+            if proc.poll() is None:
+                proc.kill()  # Popen.__exit__ closes the pipe and reaps the child.
+    return pc, lens, t
 
 def norm(s, w=40):
     # rolling 3/97 percentile over +-w frames (~0.33 s at 120 fps, several switches): camera auto-exposure drifts a lot
@@ -73,19 +126,10 @@ def crossing(s, t, tc, new, f, reach=15):
     return t[k - 1] + ((f - a) / (b - a) if b != a else 0) * (t[k] - t[k - 1])
 
 def measure(path, mode, lens_box, pc_rows, pc_box=None):
-    v, t = decode(os.path.expanduser(path))
-    if len(t) != len(v) or len(t) < 2 or not np.isfinite(t).all() or not (np.diff(t) > 0).all():
-        raise ValueError("need at least two frames with matching, finite, increasing timestamps")
+    pc, lens, t = decode(os.path.expanduser(path), mode, lens_box, pc_box or (0, W, 0, pc_rows))
     t = t - t[0]
-    if pc_box: px0, px1, py0, py1 = pc_box; top = v[:, py0:py1, px0:px1].astype(np.float32)
-    else: top = v[:, :pc_rows].astype(np.float32)
-    pc = (top[..., 1] - (top[..., 0] + top[..., 2]) / 2).mean((1, 2))          # green(+) vs magenta(-)
-    x0, x1, y0, y1 = lens_box
-    roi = v[:, y0:y1, x0:x1].astype(np.float32).mean(3).reshape(len(v), -1)
-    if mode == 'full':   # lens moves around inside the box: mean of its brightest 6% follows the lens
-        lens = np.sort(roi, 1)[:, -roi.shape[1] * 6 // 100:].mean(1)
-    else:                # bars: brightness barely changes, the pattern does -> 1st principal component
-        X = roi.astype(np.float64); X -= X.mean(0)
+    if mode == 'bars':  # brightness barely changes, the pattern does -> 1st principal component
+        X = lens.astype(np.float64); X -= X.mean(0)
         with np.errstate(all="ignore"):  # macOS Accelerate matmul raises spurious FP warnings
             lens = X @ np.linalg.svd(X, full_matrices=False)[2][0]
     w = min(len(t), max(1, round(0.33 / np.median(np.diff(t)))))  # +/-0.33 s, bounded by clip length
