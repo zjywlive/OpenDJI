@@ -1,0 +1,289 @@
+{
+  "schema": 1,
+  "date": "2026-12-12",
+  "status": "scope_only",
+  "scope": [
+    "all_visible_git_branches",
+    "tags",
+    "reachable_history",
+    "source_snapshots",
+    "public_release_assets",
+    "available_actions_artifacts",
+    "sha256_inventory",
+    "offline_restore_verification"
+  ],
+  "repositories": [
+    {
+      "id": "LAP87_OpenDJI",
+      "repo": "LAP87/OpenDJI",
+      "url": "https://github.com/LAP87/OpenDJI.git",
+      "anchors": [
+        "d796a45a8ccd6133bfb0f5b8d20e3db1669652a2",
+        "61f3eccaaaef6ac592a84db00405faaedbe6a443",
+        "9151bf28da4b8f75bf9f67213b4046761560d2a9",
+        "f528130dc5ad69bf0d23b08bde37c053aa842fe1",
+        "222125d0e1b4cc4b398e924a707e1e85c979dcd1",
+        "6e0b3791c6598e458d2fc3ab5c18f1f8a6cac9e4",
+        "6cc30ea1a4220990882b6950113be5d271740ac4"
+      ]
+    },
+    {
+      "id": "0x796935_AnalG3N",
+      "repo": "0x796935/AnalG3N",
+      "url": "https://github.com/0x796935/AnalG3N.git",
+      "anchors": [
+        "2365b059a5ed05131f2b75d527f570982824c94f",
+        "a6c86166d28973ad95a734866a540ecffa6721be"
+      ]
+    },
+    {
+      "id": "aduewel_OpenDJI",
+      "repo": "aduewel/OpenDJI",
+      "url": "https://github.com/aduewel/OpenDJI.git",
+      "anchors": [
+        "474c595ea07e981575d0e25ebfd0260359e67f95",
+        "3a885cd018ffa72447ffb047d227b1be76f627a1",
+        "84d2569870c14e973f474afb8fe3a58f6bc3990a",
+        "11675f19c6db396770191c3e95dea297087c1cd8",
+        "fdb819d22ac07f72a3d7b6217209200c757a9277",
+        "41a61ce367b9a0b024d9895e10fda6ae398ff054",
+        "a18d6da691d51eaba969c66d68c212fb2681d15c",
+        "fbbf2082d60de0649f3a6fce7e79410844a8996c"
+      ]
+    },
+    {
+      "id": "SlayMedia_OpenDJI",
+      "repo": "SlayMedia/OpenDJI",
+      "url": "https://github.com/SlayMedia/OpenDJI.git",
+      "anchors": [
+        "f9b67b5cc2706d1546b3f583bb6b1400ea037359",
+        "0bae1efb97b8ce95f0945a850959151a4668b4b7",
+        "01ff7b8082a268a2c38c71e50cd781dfd79de8f9",
+        "30a423064d6ef6dd3e88a1b87665a641b55d7acd",
+        "daade4fa471ba5070bb99bde32c4851f8a48834c"
+      ]
+    },
+    {
+      "id": "MacieGx_OpenDJI",
+      "repo": "MacieGx/OpenDJI",
+      "url": "https://github.com/MacieGx/OpenDJI.git",
+      "anchors": [
+        "fd7505dad9c07d6503c6901c5a35260cf75604d9",
+        "11b592f1c912c3b8d1f92887f7d9777024576418",
+        "ead3a01cd3b991fdf46a6736e1686446b1d1c180",
+        "3cf2303837057642d4620da62b23f8575931751a",
+        "c140dbf24e30af73329390961a078cb39a349c94",
+        "d7feb0527b6718b82ba9de41a60450e47f57f351",
+        "65b3c524543fcc1f846d28a2b4c64bdace2826fa"
+      ]
+    },
+    {
+      "id": "FelipeCris_OpenDJI",
+      "repo": "FelipeCris/OpenDJI",
+      "url": "https://github.com/FelipeCris/OpenDJI.git",
+      "anchors": [
+        "1ec4512d08a7d8106c0e808e6ef153383881be50",
+        "ef3808a79f12f31668879b1831297243b5823b52",
+        "5e4a28586e4af13fd4c213a67582d0f94aac5a76",
+        "eebc1699057b150e42bbde1f8d3eba8ca8a7b408",
+        "fc985c58923a772d467c71db89877772b64ddb35",
+        "ae23ec4e26521f63e734c193189c34eca9907926"
+      ]
+    },
+    {
+      "id": "syjjx_OpenDJI",
+      "repo": "syjjx/OpenDJI",
+      "url": "https://github.com/syjjx/OpenDJI.git",
+      "anchors": [
+        "355effce9b09250cfe4daa0e1959ba4efdb5306f"
+      ]
+    },
+    {
+      "id": "lustered_OpenDJI",
+      "repo": "lustered/OpenDJI",
+      "url": "https://github.com/lustered/OpenDJI.git",
+      "anchors": [
+        "dcd4e5ee02f2762748191cd2f631f8bf048bccb3"
+      ]
+    },
+    {
+      "id": "tinkerglass-org_tinkerglass",
+      "repo": "tinkerglass-org/tinkerglass",
+      "url": "https://github.com/tinkerglass-org/tinkerglass.git",
+      "display_name": "Tinkerglass",
+      "github_id": 1470752679,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "0c9badb5f69c902962cdd6b49f71d85b006fa3a1",
+        "36515ddf4585dd86ef04a831edf36b29412c976c",
+        "412b79843d2b9097d8cfe82a482eea95716ab50e",
+        "42b3b5a9180a57b37945a3ec1cb17c40d9f545f0",
+        "63cc74c1873134038ebb82eb84249c537530b904",
+        "6df51d56263bd050396eed1b04d5a3affe6f17f9",
+        "6e9e78034bae222594f70fc73a77f05a66a61e01",
+        "9d7102221dc9a9d5d6b2206b0aaf2df549797a57",
+        "c0c1b026e9fe1802bd6abe0e5f9aa06857445094",
+        "d2bef0fc6dcefc63618010448f411f53f9ea1020",
+        "e47085762846e4d770d0cd316efe1dfb88a9d49e",
+        "ea0ed64ed37787b01c61137aa34d9f0764f57aa8",
+        "ec63fcda4841bbdc9955888bc8ebbeb294fc1cc3"
+      ],
+      "observed_heads": {
+        "refs/heads/camera-wide-fov": "42b3b5a9180a57b37945a3ec1cb17c40d9f545f0",
+        "refs/heads/feat/mod-marketplace": "6df51d56263bd050396eed1b04d5a3affe6f17f9",
+        "refs/heads/feat/phone-app": "e47085762846e4d770d0cd316efe1dfb88a9d49e",
+        "refs/heads/main": "6e9e78034bae222594f70fc73a77f05a66a61e01",
+        "refs/heads/typed-tgd-status": "ea0ed64ed37787b01c61137aa34d9f0764f57aa8",
+        "refs/heads/users/dgalants/analog-20mhz-pr": "c0c1b026e9fe1802bd6abe0e5f9aa06857445094",
+        "refs/heads/users/dgalants/analog-rec-pr": "0c9badb5f69c902962cdd6b49f71d85b006fa3a1",
+        "refs/heads/users/stv0g/mod-proxy-images": "36515ddf4585dd86ef04a831edf36b29412c976c",
+        "refs/heads/users/stv0g/navigation-keycaps-screenshots": "ec63fcda4841bbdc9955888bc8ebbeb294fc1cc3",
+        "refs/heads/users/stv0g/screencast-save": "412b79843d2b9097d8cfe82a482eea95716ab50e",
+        "refs/heads/users/stv0g/settings-poweroff-images": "63cc74c1873134038ebb82eb84249c537530b904",
+        "refs/heads/users/zuim/mod-list-unify": "9d7102221dc9a9d5d6b2206b0aaf2df549797a57",
+        "refs/heads/users/zuim/mod-list-unify-screenshots": "d2bef0fc6dcefc63618010448f411f53f9ea1020"
+      },
+      "observed_tags": {
+        "refs/tags/v0.1.0": "505aeb0322b6d316530869438e27041871df73ff",
+        "refs/tags/v0.1.1": "eeb3281b5739659dd77db5f834a9693ac591d3da",
+        "refs/tags/v0.2.0": "0263e3aeb924bfc3a55b1309ffe1e2deda5c4b7d",
+        "refs/tags/v0.3.0": "e4a94b7052d86f34d1e40bd0b2e8efe57e32682c"
+      }
+    },
+    {
+      "id": "SkinyShark_djAI",
+      "repo": "SkinyShark/djAI",
+      "url": "https://github.com/SkinyShark/djAI.git",
+      "display_name": "djAI",
+      "github_id": 1491389227,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "168f66fa3a45c9acbfd0397c9e22b6322859aa7e",
+        "29d5ee910fc4a8f8e77491303a5e2f75259cd106"
+      ],
+      "observed_heads": {
+        "refs/heads/develop": "29d5ee910fc4a8f8e77491303a5e2f75259cd106",
+        "refs/heads/main": "168f66fa3a45c9acbfd0397c9e22b6322859aa7e"
+      },
+      "observed_tags": {
+        "refs/tags/v1.0.0": "8afbd112c4786b64dd8739a98efa6f9cfe67fcf7",
+        "refs/tags/v1.0.1": "3d0916ad3917ae65300534947554229f9127b16b",
+        "refs/tags/v1.0.2": "f11a6d955d6ba1eff76376075e48394fb6213ea5",
+        "refs/tags/v1.0.3": "168f66fa3a45c9acbfd0397c9e22b6322859aa7e"
+      }
+    },
+    {
+      "id": "LeZed97_OpenG3",
+      "repo": "LeZed97/OpenG3",
+      "url": "https://github.com/LeZed97/OpenG3.git",
+      "display_name": "OpenG3",
+      "github_id": 1488270639,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2"
+      ],
+      "observed_heads": {
+        "refs/heads/main": "d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2"
+      },
+      "observed_tags": {
+        "refs/tags/v0.1.0": "d2660cdddc95fb0a9857e6e72572a0cba6fa1bc2"
+      }
+    },
+    {
+      "id": "AndriiShramko_shramko-analog-fpv-link",
+      "repo": "AndriiShramko/shramko-analog-fpv-link",
+      "url": "https://github.com/AndriiShramko/shramko-analog-fpv-link.git",
+      "display_name": "Shramko Analog FPV Link",
+      "github_id": 1484799479,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "217dc614b4f4d69b0d5b95a751c53d63429bd7b7",
+        "29c3c84f412b065399b66d18f7c9eaabb4f45b82",
+        "3058cd26ef0640684e2ac1d6691763c48406a9c2",
+        "3613131e3b462d548a9a8e095eaad3020ebdaf3d",
+        "3cdf665ad829057a7165520e3294a48b3505a506",
+        "4c8292ed71ef852fc1a0d20d323e4721e37d0506",
+        "53db0ed9b9cc326cc15c1bb5e7ccc2ddd7692214",
+        "7110f229c3a58fda63491d80e992d5df6cb98904",
+        "89c67c98eea2aac5e10d5b8f097fee961d04cee6",
+        "accec395e75c9e3efdf5d5228585d2cb6724f1f8",
+        "b9a850874ec2860ea3757e309cef7933ac48255a",
+        "ce571694294a931e2ca5ffe9e9b5dc09ab8ba547",
+        "d16cd20867a1b18ab24c0ca1fbda2520e7f22684",
+        "d33bd7cd3eb66c32aa1b24ce2e4d0f2019354f25",
+        "ed1e71a2b777e8361ca0e4a107aa367b2769fbfa",
+        "fd9940faf038736c5478f36ba85c4bf5b61ac9ca"
+      ],
+      "observed_heads": {
+        "refs/heads/collab/analog-low-latency": "d33bd7cd3eb66c32aa1b24ce2e4d0f2019354f25",
+        "refs/heads/docs/v0.2-publish": "ed1e71a2b777e8361ca0e4a107aa367b2769fbfa",
+        "refs/heads/feat/colour": "4c8292ed71ef852fc1a0d20d323e4721e37d0506",
+        "refs/heads/feat/oneclick-package": "53db0ed9b9cc326cc15c1bb5e7ccc2ddd7692214",
+        "refs/heads/main": "4c8292ed71ef852fc1a0d20d323e4721e37d0506",
+        "refs/heads/recon/phase1-goggles3": "d16cd20867a1b18ab24c0ca1fbda2520e7f22684",
+        "refs/heads/release/v0.1-alpha": "217dc614b4f4d69b0d5b95a751c53d63429bd7b7",
+        "refs/heads/release/v0.2-alpha": "b9a850874ec2860ea3757e309cef7933ac48255a",
+        "refs/heads/release/v0.3-alpha": "3cdf665ad829057a7165520e3294a48b3505a506",
+        "refs/heads/task/arm-state": "7110f229c3a58fda63491d80e992d5df6cb98904",
+        "refs/heads/task/clean-picture": "3058cd26ef0640684e2ac1d6691763c48406a9c2",
+        "refs/heads/task/goggles-controller": "29c3c84f412b065399b66d18f7c9eaabb4f45b82",
+        "refs/heads/task/latency-g2g": "ce571694294a931e2ca5ffe9e9b5dc09ab8ba547",
+        "refs/heads/task/menu-integration": "fd9940faf038736c5478f36ba85c4bf5b61ac9ca",
+        "refs/heads/task/replay-bench": "89c67c98eea2aac5e10d5b8f097fee961d04cee6",
+        "refs/heads/tester/ggl-p17-5865-lock": "3613131e3b462d548a9a8e095eaad3020ebdaf3d",
+        "refs/heads/wip/stream-lanes-handoff": "accec395e75c9e3efdf5d5228585d2cb6724f1f8"
+      },
+      "observed_tags": {
+        "refs/tags/v0.1.0-alpha": "40d4f995123c48aaad0ccf76ac9d806deafbdc5c",
+        "refs/tags/v0.2.0-alpha": "bf13a657b6778cab389d4fe3743d5bae8eec2c98",
+        "refs/tags/v0.3.0-alpha": "b71eeff5742d5c816468c905edbc80e35565c075",
+        "refs/tags/v0.3.1-alpha": "a0e65652ab87312883f4fdcff76a1e866a01024c"
+      }
+    },
+    {
+      "id": "mojavemesa-lgtm_fuck-visor",
+      "repo": "mojavemesa-lgtm/fuck-visor",
+      "url": "https://github.com/mojavemesa-lgtm/fuck-visor.git",
+      "display_name": "Free-Visor",
+      "github_id": 1487869316,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "8ec6c49e28602724ab22cf16df1bf7c781427e12"
+      ],
+      "observed_heads": {
+        "refs/heads/main": "8ec6c49e28602724ab22cf16df1bf7c781427e12"
+      },
+      "observed_tags": {},
+      "previous_name": "mojavemesa-lgtm/free-visor"
+    },
+    {
+      "id": "juliensnz_goggles3-analog",
+      "repo": "juliensnz/goggles3-analog",
+      "url": "https://github.com/juliensnz/goggles3-analog.git",
+      "display_name": "goggles3-analog",
+      "github_id": 1478460774,
+      "added_on": "2026-12-12",
+      "default_branch": "main",
+      "anchors": [
+        "45129c358f4a3e908a0efc7e637a5506f576c60d"
+      ],
+      "observed_heads": {
+        "refs/heads/main": "45129c358f4a3e908a0efc7e637a5506f576c60d"
+      },
+      "observed_tags": {}
+    }
+  ],
+  "alternate_sources": [
+    {
+      "id": "codeberg_yi5_AnalG3N",
+      "repo": "yi5/AnalG3N",
+      "url": "https://codeberg.org/yi5/AnalG3N.git",
+      "api": "https://codeberg.org/api/v1/repos/yi5/AnalG3N"
+    }
+  ]
+}

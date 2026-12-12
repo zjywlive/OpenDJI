@@ -1,0 +1,26 @@
+# OpenDJI 灾备包离线校验与恢复演练
+
+适用于项目两轮 Windows 灾备打包脚本使用的格式。仅需 Python 3.9+ 标准库。工具只读打开本地 ZIP，不联网，不连接设备，不执行包内脚本或安装器。
+
+[2026 年 12 月 12 日灾备范围](scope-2026-12-12.json)登记了 14 个 GitHub 来源和 1 个 Codeberg 来源。新增 Tinkerglass、djAI、OpenG3、Shramko Analog FPV Link、Free-Visor、goggles3-analog 共 35 个分支和 13 个标签。该文件仅记录公开来源、历史锚点及当时观察到的引用。新增六项尚未制作归档，不包含在两份历史 ZIP 中。
+
+在仓库根目录运行。以下示例使用 2026-12-10 首轮备份的大小与 SHA-256，假设仓库位于交接目录下的 `work/`。请从可信的独立记录取得对应包的两个值。直接用待检查文件自己算出的摘要无法判断它是否被替换。
+
+```sh
+archive=../outputs/OpenDJI_Disaster_Backup_2026-12-10.zip
+bytes=188227326
+sha=8416dfe238dba453b00dabfca19270ee113a6b6f1336e032b35b8701886af730
+python3 tools/backup-audit/backup_audit.py verify "$archive" --bytes "$bytes" --sha256 "$sha"
+python3 tools/backup-audit/backup_audit.py restore "$archive" "$HOME/OpenDJI-drill" --bytes "$bytes" --sha256 "$sha"
+```
+
+- `verify` 不写文件。`restore` 会重新校验整包，在全部通过后才创建目标目录。父目录须已存在、可信、无符号链接，演练期间请勿并发修改。目标即使是空目录也拒绝覆盖。
+- 工具核对 ZIP 大小和 SHA-256、内部清单一致性、文件集合、大小、CRC 和 SHA-256。拒绝路径穿越、重名、链接和特殊文件。仅支持未加密、未压缩的单根目录 ZIP，根下须有 schema 1 的 `inventory.json` 和按清单顺序追加 inventory 摘要的 `SHA256SUMS.txt`，两者各限 16 MiB。
+- 恢复时去掉一层包根目录，保留两份清单，不继承可执行权限。请预留约一个 ZIP 大小的空间。逐文件读回复核，出错时尝试清理本次创建的目录。强制中断或断电可能留下不完整目录。仅以退出码 0 和 `PASS` 为成功，1 表示校验或恢复失败，2 表示命令参数错误。
+- 本演练只验证文件内容。它不创建新备份，也不验证 Git 仓库可用性或设备恢复能力。
+
+合成样本测试使用临时目录，无需真实灾备包。
+
+```sh
+python3 -B -m unittest discover -s tools/backup-audit -v
+```
