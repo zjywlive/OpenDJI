@@ -20,14 +20,41 @@ static volatile sig_atomic_t stopped;
 static void finish(int sig) { (void)sig; stopped = 1; }
 
 static FILE *avi;
+static char *pending;
 static uint32_t frames, bytes, rate;
 static dvr_idx_entry_t index_entries[DVR_MAX_FRAMES];
 static unsigned char jpeg[DVR_JPEG_CAP];
 static void fail(const char *msg) { perror(msg); exit(1); }
 
+static void cleanup(void)
+{
+    if (unlink(pending)) perror(pending);
+    free(pending);
+}
+
+static void begin_avi(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    size_t dir = slash ? (size_t)(slash - path + 1) : 0;
+    const char name[] = ".video-XXXXXX";
+    pending = malloc(dir + sizeof name);
+    if (!pending) fail("AVI path");
+    memcpy(pending, path, dir);
+    memcpy(pending + dir, name, sizeof name);
+    int fd = mkstemp(pending);
+    if (fd < 0) fail(path);
+    if (atexit(cleanup)) {
+        cleanup();
+        fprintf(stderr, "cannot register AVI cleanup\n");
+        exit(1);
+    }
+    avi = fdopen(fd, "wb");
+    if (!avi) fail(path);
+}
+
 static void put(const void *data, size_t n)
 {
-    if (fwrite(data, 1, n, avi) != n) fail("AVI write");
+    if (fwrite(data, 1, n, avi) != n || ferror(avi)) fail("AVI write");
 }
 
 static void header(uint32_t idx_bytes)
@@ -55,7 +82,7 @@ static void record(const uint32_t *px)
     if (frames == DVR_MAX_FRAMES || bytes > UINT32_MAX - 1024u * 1024u) stopped = 1;
 }
 
-static void finalize(void)
+static void finalize(const char *path)
 {
     unsigned char idx[8] = {'i','d','x','1'};
     dvr_le32(idx + 4, 16u * frames);
@@ -68,6 +95,8 @@ static void finalize(void)
     }
     header(8 + 16 * frames);
     if (fclose(avi)) fail("AVI close");
+    /* An existing name, including a concurrent arrival, wins atomically. */
+    if (link(pending, path)) fail(path);
     fprintf(stderr, "%u frames, %u fps\n", frames, rate);
 }
 
@@ -103,8 +132,38 @@ static void capture(const char *path, int limit, odji_canvas_shm_t *snap)
     }
 }
 
-static void decode(cvbs_cfg_t *cfg, odji_canvas_shm_t *out, int wide)
+/* Only expose a canvas after a decodable field arrives. Opening the name
+ * exclusively also lets the filesystem resolve aliases of the AVI path. */
+static odji_canvas_shm_t *start_canvas(const char *dst, const char *movie)
 {
+    int fd = open(dst, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) fail(dst);
+    struct stat st;
+    odji_canvas_shm_t *out = MAP_FAILED;
+    if (lstat(movie, &st) == 0) {
+        /* The canvas itself may now occupy the requested movie name,
+         * or another recorder may have claimed it while we decoded. */
+        errno = EEXIST;
+    } else if (errno == ENOENT && ftruncate(fd, sizeof *out) == 0) {
+        out = mmap(NULL, sizeof *out, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    if (out == MAP_FAILED) {
+        int saved = errno;
+        struct stat created, named;
+        if (!fstat(fd, &created) && !lstat(dst, &named) &&
+            created.st_dev == named.st_dev && created.st_ino == named.st_ino)
+            unlink(dst);
+        close(fd);
+        errno = saved;
+        fail(dst);
+    }
+    close(fd);
+    return out;
+}
+
+static void decode(cvbs_cfg_t *cfg, const char *dst, const char *movie, int wide)
+{
+    odji_canvas_shm_t *out = NULL;
     static uint8_t ring[1 << 20];
     static uint32_t native[CVBS_W * CVBS_H_MAX * 2], pixels[ODJI_CANVAS_PIXELS];
     cvbs_view_t view = {.buf = ring, .mask = sizeof ring - 1};
@@ -115,10 +174,8 @@ static void decode(cvbs_cfg_t *cfg, odji_canvas_shm_t *out, int wide)
         size_t offset = view.wr & view.mask;
         size_t room = sizeof ring - offset;
         size_t n = fread(ring + offset, 1, room < 16384 ? room : 16384, stdin);
-        if (!n) {
-            if (ferror(stdin) && !stopped) fail("phase input");
-            break;
-        }
+        if (ferror(stdin) && !(stopped && errno == EINTR)) fail("phase input");
+        if (!n) break;
         view.wr += n;
         view.floor = view.wr > sizeof ring ? view.wr - sizeof ring : 0;
         for (int step = 0; step < 64 && !stopped && cvbs_need(d) <= view.wr; step++) {
@@ -137,10 +194,12 @@ static void decode(cvbs_cfg_t *cfg, odji_canvas_shm_t *out, int wide)
                             native[(y * rows / DVR_H) * CVBS_W + (x-left) * CVBS_W / w];
             }
             if (!frames) rate = cvbs_stats(d)->std == CVBS_PAL ? 50 : 60;
+            if (dst && !out) out = start_canvas(dst, movie);
             if (out) odji_canvas_shm_publish(out, 1, 0, 0, 0, o.locked ? 100 : 0, pixels);
             record(pixels);
         }
     }
+    if (out) munmap(out, sizeof *out);
     free(d);
 }
 
@@ -168,31 +227,31 @@ int main(int argc, char **argv)
         limit < 0 || cfg.deint < 0 || cfg.deint > 3 || cfg.sat_pct < 0 || cfg.sat_pct > 200 ||
         (cfg.fs != 15360000 && cfg.fs != 10240000 && cfg.fs != 7680000)) goto usage;
     if (src && access(src, R_OK)) fail(src);
-    if (access(argv[1], F_OK) == 0) { fprintf(stderr, "output already exists\n"); return 1; }
-    signal(SIGINT, finish);
-    signal(SIGTERM, finish);
-    odji_canvas_shm_t *out = NULL;
-    if (dst) {
-        int fd = open(dst, O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd < 0 || ftruncate(fd, sizeof *out)) fail(dst);
-        out = mmap(NULL, sizeof *out, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (out == MAP_FAILED) fail("canvas mmap");
-        close(fd);
+    struct stat st;
+    if (!lstat(argv[1], &st) || (dst && (!strcmp(dst, argv[1]) || !lstat(dst, &st)))) {
+        fprintf(stderr, "output already exists or paths coincide\n");
+        return 1;
     }
-    /* Keep the output name available for retry until the first snapshot is valid. */
+    struct sigaction action = {.sa_handler = finish};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL)) fail("signal");
+    /* Treat file size limits as ordinary write failures so cleanup still runs. */
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR) fail("SIGXFSZ");
     static odji_canvas_shm_t snap;
     if (src && !read_frame(src, &snap)) {
         fprintf(stderr, "missing or incomplete canvas\n");
         return 1;
     }
-    avi = fopen(argv[1], "wbx");
-    if (!avi) fail(argv[1]);
+    begin_avi(argv[1]);
     header(0);
     if (src) capture(src, limit, &snap);
-    else decode(&cfg, out, wide);
-    if (out) munmap(out, sizeof *out);
-    finalize();
-    return frames ? 0 : 1;
+    else decode(&cfg, dst, argv[1], wide);
+    if (!frames) {
+        fprintf(stderr, "no complete video frames\n");
+        return 1;
+    }
+    finalize(argv[1]);
+    return 0;
 usage:
     fprintf(stderr, "video NEW.avi [--canvas OSDR [--fps N] [--frames N] | --publish NEW.shm]\n"
                     "  [--rate 15360000|10240000|7680000] [--deint 0..3] [--mono] [--4:3]\n"

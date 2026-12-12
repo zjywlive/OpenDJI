@@ -1,6 +1,7 @@
 """Offline receiver -> canvas -> indexed AVI round-trip, with no device access."""
 import os
 from pathlib import Path
+import resource
 import shutil
 import struct
 import subprocess
@@ -37,6 +38,18 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     raw = root / 'phase.s8'
     run(build / 'test_cvbs', env=dict(os.environ, ODJI_PHASE_FIXTURE=str(raw)))
+    # Different spellings of one output must not leave a canvas at the AVI path.
+    aliased = root / 'same.avi'
+    partial = root / 'partial.shm'
+    def restrict_canvas():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (32768, 32768))
+
+    for dest, setup in ((str(root) + '/./same.avi', None), (partial, restrict_canvas)):
+        with raw.open('rb') as source:
+            error = subprocess.run([build / 'video', aliased, '--publish', dest],
+                                   stdin=source, capture_output=True, timeout=10, preexec_fn=setup)
+        assert error.returncode == 1 and error.stderr
+        assert not aliased.exists() and not partial.exists(), 'failed setup left a canvas behind'
     canvas = root / 'live.shm'
     for mode in range(4):
         output = root / f'{mode}.avi'
