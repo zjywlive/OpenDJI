@@ -62,7 +62,21 @@ def parse_metrics(fields):
     return data
 
 
-def read_samples(path, order):
+def read_sample(file, window):
+    if window is None:
+        return parse(file.read_text(encoding="utf-8-sig"))
+    # record_status writes capture_ms first. File names can change on copy.
+    with file.open("rb", buffering=0) as stream:
+        prefix = stream.read(32)
+        match = re.match(rb"capture_ms=([0-9]{1,10})\r?\n", prefix)
+        if match:
+            ms = int(match[1])
+            if ms <= UINT[1] and not window[0] <= ms < window[1]:
+                return {"capture_ms": ms}
+        return parse((prefix + stream.read()).decode("utf-8-sig"))
+
+
+def read_samples(path, order, window=None):
     if path.is_dir():
         files = sorted(p for p in path.glob("*.status") if p.is_file())
         if order == "mtime":
@@ -74,11 +88,24 @@ def read_samples(path, order):
     else:
         raise ValueError(f"找不到可读快照或目录 {path}")
     samples = []
+    previous = -1
     for file in files:
         try:
-            samples.append((file.name, parse(file.read_text(encoding="utf-8-sig"))))
+            data = read_sample(file, window)
+            if window is not None:
+                if "capture_ms" not in data:
+                    raise ValueError("按时间筛选需要每份快照包含 capture_ms")
+                ms = data["capture_ms"]
+                if ms <= previous:
+                    raise ValueError("capture_ms 须严格递增，请检查排序和会话")
+                previous = ms
+                if not window[0] <= ms < window[1]:
+                    continue
+            samples.append((file.name, data))
         except ValueError as error:
             raise ValueError(f"{file.name} · {error}") from error
+    if not samples:
+        raise ValueError("所选时间区间没有记录，无法推断这段时间的状态")
     return samples
 
 
@@ -100,15 +127,17 @@ def state(data):
     return 3
 
 
-def events(samples):
+def events(samples, *, windowed=False):
     """Compare adjacent observations only, keeping counter baselines across missing keys."""
     counters = {}
     seen_sync = False
     prev = {}
-    for name, data in samples:
+    for index, (name, data) in enumerate(samples):
         if "source_issue" in data:
             if prev.get("source_issue") != data["source_issue"]:
                 kind = "中断原因变化" if "source_issue" in prev else "状态源中断"
+                if windowed and index == 0:
+                    kind = "区间首条记录异常"
                 yield name, kind, ISSUES[data["source_issue"]]
             prev = data
             continue
@@ -181,11 +210,12 @@ meter{width:42px;margin-right:6px;vertical-align:middle}p{margin:6px 0}footer{ma
 """
 
 
-def timeline(samples):
+def timeline(samples, window=None):
     times = [d.get("capture_ms") for _, d in samples]
     if not times or None in times or any(a >= b for a, b in zip(times, times[1:])):
         return ""
-    last = max(times[-1], 1)
+    start, end = window or (0, times[-1])
+    duration = max(end - start, 1)
     # Each mark represents an observation only. Never interpolate missing data.
     lanes = ("同步且画布新鲜", "同步但画布异常", "失同步或信息不足", "状态源异常")
     colors = ("#077b6b", "#ae570c", "#596986", "#a52442")
@@ -195,21 +225,21 @@ def timeline(samples):
         lane = 3 if "source_issue" in d else 0 if s == 6 else 1 if s in (4, 5) else 2
         label = ISSUES[d["source_issue"]] if "source_issue" in d else STATES[s]
         stamp = d["capture_ms"] / 1000
-        x = 10 + 980 * d["capture_ms"] / last
+        x = 10 + 980 * (d["capture_ms"] - start) / duration
         marks.append(f'<rect x="{x:.2f}" y="{lane * 30 + 5}" width="5" height="19" rx="2" fill="{colors[lane]}">'
                      f'<title>{stamp:.3f} s · {label} · {escape(name)}</title></rect>')
     labels = "".join(f'<div style="color:{c}">{label}</div>' for label, c in zip(lanes, colors))
     return f"""<h2>采样时间线</h2>
-<p>横轴为采样开始后的秒数。仅标记变化，空白处没有新增记录。鼠标停留可查看时间。</p>
+<p>横轴为采样开始后的秒数。仅标记实际记录，空白处无法确认状态是否正常。鼠标停留可查看时间。</p>
 <div class="box" style="padding:14px"><div style="display:grid;grid-template-columns:120px 1fr">
 <div style="line-height:30px;font-size:13px">{labels}</div>
 <svg role="img" aria-label="接收状态变化" viewBox="0 0 1000 120" preserveAspectRatio="none"
  width="100%" height="120" style="background:repeating-linear-gradient(#f5f8fa 0 29px,#dbe3e7 29px 30px)">
 {''.join(marks)}</svg></div><div style="display:flex;justify-content:space-between;margin-left:120px">
-<small>0 s</small><small>{times[-1]/1000:.3f} s</small></div></div>"""
+<small>{start/1000:.3f} s</small><small>{end/1000:.3f} s</small></div></div>"""
 
 
-def render(samples, source):
+def render(samples, source, window=None):
     def stamp(name, data):
         if "capture_ms" in data:
             return f'{data["capture_ms"]/1000:.3f} s<br><small>{escape(name)}</small>'
@@ -219,7 +249,8 @@ def render(samples, source):
     live = sum(d.get("video_live") == 1 for d in valid)
     missing = sum("canvas_age_ms" not in d for d in valid)
     stalled = sum(state(d) == 4 for d in valid)
-    changes = list(events((stamp(name, d), d) for name, d in samples))
+    observations = ((stamp(name, d), d) for name, d in samples)
+    changes = list(events(observations, windowed=window is not None))
     counts = Counter(kind for _, kind, _ in changes)
     event_rows = "".join(f"<tr><td>{name}</td><td>{kind}</td><td>{detail}</td></tr>"
                          for name, kind, detail in changes)
@@ -262,13 +293,17 @@ def render(samples, source):
     titles = ("快照", "运行 s", "接收状态", "画布 Hz", "场 / 秒", "场龄 ms", "画布龄 ms", "评分 0",
               "评分 1", "通道", "切换", "画布累计", "场累计")
     heads = "".join(f'<th scope="col">{t}</th>' for t in titles)
+    note = ""
+    if window is not None:
+        note = (f"<p>采样区间 [{window[0]}, {window[1]}) 毫秒，含起点、不含终点。"
+                "仅比较区间内的记录。会话累计值和最长画布间隔可能含区间前的历史。</p>")
     return f"""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenDJI · 接收质量报告</title><style>{STYLE}</style>
 <main><header><small>OpenDJI　/　ANALOG RX</small><h1>接收质量报告</h1>
 <mark>{escape(source)}</mark>　{len(valid)} 份快照 · 有同步 {live} 份 · 缺画布龄 {missing} 份 · 状态源异常标记 {len(samples) - len(valid)} 条</header>
-<section>{summary}</section>
-{timeline(samples)}
+{note}<section>{summary}</section>
+{timeline(samples, window)}
 <h2>观测事件</h2>
 <p>仅比较相邻有效读数。计数回退时分段，状态文件缺失或停更不视为信号丢失。快照间隔无法代表停顿时长。</p>
 {event_table}
@@ -357,18 +392,27 @@ def main():
     inputs.add_argument("--input", type=Path, help="单个快照或包含 *.status 的目录")
     inputs.add_argument("--matrix", type=Path, help="已保存的 analog_matrix.sh CSV")
     parser.add_argument("--order", choices=("name", "mtime"), default="name")
+    parser.add_argument("--start-ms", type=int, help="采样开始后的毫秒数，含起点")
+    parser.add_argument("--end-ms", type=int, help="采样开始后的毫秒数，不含终点")
     parser.add_argument("-o", "--output", type=Path, required=True, help="新建 HTML 文件")
     args = parser.parse_args()
+    window = None
+    if args.start_ms is not None or args.end_ms is not None:
+        if not args.input or args.start_ms is None or args.end_ms is None:
+            parser.error("--start-ms 和 --end-ms 须成对使用，且仅适用于 --input")
+        if not 0 <= args.start_ms < args.end_ms <= UINT[1] + 1:
+            parser.error(f"时间区间须满足 0 <= --start-ms < --end-ms <= {UINT[1] + 1}")
+        window = (args.start_ms, args.end_ms)
     try:
         if args.matrix:
             report = render_matrix(args.matrix)
         elif args.demo:
             report = render(demo(), "合成示例 · 非设备实测")
         else:
-            samples = read_samples(args.input, args.order)
+            samples = read_samples(args.input, args.order, window)
             order = "文件名" if args.order == "name" else "修改时间"
             label = f"本地快照 · 按{order}升序" if args.input.is_dir() else "本地快照 · 单文件"
-            report = render(samples, label)
+            report = render(samples, label, window)
         with args.output.open("x", encoding="utf-8") as file:
             file.write(report)
     except (ValueError, OSError, csv.Error) as error:

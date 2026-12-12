@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased · Short captures and recording consistency
+
+- Replay short PAL captures using the detected line geometry. Preserve the last valid field when a file ends on a standard change.
+- Filter receiver reports by capture time and flag mixed frame rates across numbered AVI files.
+- Prevent inherited FFmpeg report settings from writing files during mirror recording, preview and latency analysis.
+
 ## Unreleased · Automatic video format changes and verification
 
 - Prevent streaming AUTO mode from publishing a field decoded with the previous video standard. Accept partial sync evidence in the Stats history.

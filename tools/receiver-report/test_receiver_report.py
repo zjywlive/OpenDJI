@@ -4,11 +4,86 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import receiver_report as report
 
 
 class ReportTests(unittest.TestCase):
+    def test_window_boundaries_and_history(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for ms, live in [(9900, 1), (10000, 0), (10500, 1), (11000, 0)]:
+                (folder / f"{ms:08d}.status").write_text(
+                    f"capture_ms={ms}\nvideo_live={live}\n", encoding="utf-8")
+            out = folder / "slice.html"
+            subprocess.run([sys.executable, "-B", report.__file__, "--input", str(folder),
+                            "--start-ms", "10000", "--end-ms", "11000", "-o", str(out)], check=True)
+            html = out.read_text(encoding="utf-8")
+            for text in ("2 份快照", "掉线 / 同步恢复<b>0 / 0", "未观测到可判定的状态变化",
+                         "10.000 s", "11.000 s", 'x="10.00"', 'x="500.00"', "空白"):
+                self.assertIn(text, html)
+            for ms in (9900, 11000):
+                self.assertNotIn(f"{ms:08d}.status", html)
+
+    def test_window_reads_capture_time_before_parsing_body(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for index in range(100):
+                (folder / f"{index:08d}.status").write_text(
+                    f"capture_ms={index * 100}\nvideo_live=1\n", encoding="utf-8")
+            with patch.object(report, "parse", wraps=report.parse) as parse:
+                samples = report.read_samples(folder, "name", (5000, 5100))
+                self.assertEqual(parse.call_count, 1)
+            self.assertEqual(samples, [("00000050.status", {"capture_ms": 5000, "video_live": 1})])
+
+    def test_window_legacy_layout_and_order(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / "a.status"
+            path.write_text("video_live=1\ncapture_ms=40", encoding="utf-8-sig")
+            self.assertEqual(report.read_samples(path, "name", (10, 41))[0][1]["capture_ms"], 40)
+            for ms in (40, 5):
+                (folder / "b.status").write_text(f"capture_ms={ms}\nvideo_live=0")
+                with self.assertRaisesRegex(ValueError, "严格递增"):
+                    report.read_samples(folder, "name", (10, 41))
+
+    def test_window_issue_only(self):
+        samples = [("x.status", {"capture_ms": 500, "source_issue": 1})]
+        html = report.render(samples, "测试", (100, 900))
+        self.assertIn("区间首条记录异常", html)
+        self.assertNotIn("状态源中断", html)
+        self.assertIn("状态文件缺失", html)
+        self.assertIn("采样区间 [100, 900)", html)
+        self.assertIn('x="500.00"', html)
+        self.assertIn("掉线 / 同步恢复<b>—", html)
+
+    def test_window_cli_errors_leave_no_report(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "analog.status"
+            out = path.with_suffix(".html")
+            path.write_text("video_live=1", encoding="utf-8")
+            base = [sys.executable, "-B", report.__file__, "-o", str(out)]
+            source = ["--input", str(path)]
+            bounds = ["--start-ms", "10", "--end-ms", "20"]
+            for args, reason in [(["--demo"] + bounds, "--input"),
+                                 (["--matrix", str(path)] + bounds, "--input"),
+                                 (source + bounds[:2], "--end-ms"),
+                                 (source + bounds[2:], "--start-ms"),
+                                 (source + bounds, "capture_ms"),
+                                 (source + ["--start-ms", "-1", "--end-ms", "5"], "区间"),
+                                 (source + ["--start-ms", "5", "--end-ms", "5"], "区间")]:
+                with self.subTest(args=args):
+                    result = subprocess.run(base + args, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse(out.exists())
+            path.write_text("capture_ms=20\nsource_issue=1", encoding="utf-8")
+            result = subprocess.run(base + source + bounds, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("没有记录", result.stderr)
+            self.assertFalse(out.exists())
+
     def test_states(self):
         for age, sticky, expected in [(249, 1, 0), (250, 1, 1), (-1, 0, 2), (550, 0, 2)]:
             with self.subTest(age=age):
