@@ -428,9 +428,76 @@ static double now_ms(void)
     return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
 }
 
+/* Reuse the PAL and NTSC test vectors. Put the signal in the second pair
+ * of each record, split mid-line, and compare all pixels and PLL state. */
+static int check_strided(const fm_cvbs_demod_t *expected, int fields,
+                         const int16_t *iq, uint32_t count)
+{
+    static fm_cvbs_demod_t actual;
+    enum { CHUNK = 4093, DC_I = 107, DC_Q = -213 };
+    int16_t records[4 * CHUNK];
+    fm_cvbs_init(&actual, expected->sample_rate_hz, 1);
+    int got = 0;
+    for (uint32_t pos = 0; pos < count; pos += CHUNK) {
+        uint32_t n = count - pos < CHUNK ? count - pos : CHUNK;
+        for (uint32_t k = 0; k < n; k++) {
+            records[4 * k]     = INT16_MAX;
+            records[4 * k + 1] = INT16_MIN;
+            records[4 * k + 2] = iq[2 * (pos + k)] + DC_I;
+            records[4 * k + 3] = iq[2 * (pos + k) + 1] + DC_Q;
+        }
+        got += fm_cvbs_process_i16_strided(&actual, records + 2, n, 4, DC_I, DC_Q);
+    }
+    if (got != fields || memcmp(expected, &actual, sizeof(actual)) != 0) {
+        fprintf(stderr, "FAIL strided I/Q std=%d fields=%d/%d\n", expected->detected_std, got, fields);
+        return 1;
+    }
+
+    /* Check both saturation limits, including the all -32768 dot product. */
+    const int16_t limits[] = { INT16_MIN, INT16_MIN, INT16_MIN, INT16_MIN };
+    fm_cvbs_process_i16_strided(&actual, limits, 2, 2, 100, 100);
+    if (actual.prev_i != INT16_MIN || actual.prev_q != INT16_MIN) return 1;
+    fm_cvbs_process_i16_strided(&actual, limits, 1, 0, INT32_MIN, INT32_MIN);
+    if (actual.prev_i != INT16_MAX || actual.prev_q != INT16_MAX) return 1;
+    printf("STRIDED I/Q std=%d: same fields, framebuffer and state\n", expected->detected_std);
+    return 0;
+}
+
+/* Degradation sweep: the published "where does colour let go, where does luma
+ * hold" curve.  Runs NTSC 15.36 MSPS at 30..0 dB in 1 dB steps and writes one
+ * CSV row per point.  Enabled by ODJI_SWEEP_CSV=<path>; no hardware needed. */
+static int run_sweep(const char *csv_path)
+{
+    static uint32_t ref[640 * 240];
+    make_ref_image(ref);
+    FILE *f = fopen(csv_path, "w");
+    if (!f) return 1;
+    fprintf(f, "snr_db,psnr_luma,chroma_mae,color_locked,chroma_gain,est_snr_db,chroma_stage,hsync\n");
+    for (int snr = 30; snr >= 0; snr--) {
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_ntsc_fm_iq(ref, 15360000u, 3, (float)snr, 0.0f,
+                                            4000000.0f, 0, &nsamp);
+        if (!iq) break;
+        fm_cvbs_demod_t d;
+        fm_cvbs_init(&d, 15360000u, 1);
+        fm_cvbs_process_i16(&d, iq, nsamp);
+        double psnr = compute_luma_psnr(ref, d.fb);
+        double mae = compute_chroma_mae(ref, d.fb);
+        fprintf(f, "%d,%.2f,%.3f,%d,%.2f,%.1f,%d,%u\n",
+                snr, psnr, mae, d.color_locked, d.chroma_gain,
+                d.est_snr_db, d.chroma_stage, d.hsync_count);
+        free(iq);
+    }
+    fclose(f);
+    printf("sweep written: %s (NTSC 15.36 MSPS, 30..0 dB, no fading)\n", csv_path);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *ppm_out = (argc > 1) ? argv[1] : NULL;
+    const char *sweep_csv = getenv("ODJI_SWEEP_CSV");
+    if (sweep_csv) return run_sweep(sweep_csv);
 
     static uint32_t ref_img[640 * 240];
     static uint32_t out_25db[640 * 240];
@@ -476,6 +543,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST1\n");
             failures++;
         }
+        failures += check_strided(&d, fields, iq, nsamp);
         free(iq);
     }
 
@@ -781,13 +849,14 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST12\n");
             failures++;
         }
+        failures += check_strided(&d, fields, iq, nsamp);
         { const char *rp = getenv("ODJI_DUMP_PALREF");
           if (rp) { FILE *f = fopen(rp, "wb"); if (f) { fprintf(f, "P6\n640 288\n255\n");
-            for (int y=0;y<288;y++) for(int x=0;x<640;x++){ uint32_t c=ref_pal[y*640+x];
+            for (int k=0;k<288*640;k++){ uint32_t c=ref_pal[k];
               unsigned char px[3]={(c>>16)&0xff,(c>>8)&0xff,c&0xff}; fwrite(px,1,3,f);} fclose(f);} } }
         { const char *dp = getenv("ODJI_DUMP_PAL");
           if (dp) { FILE *f = fopen(dp, "wb"); if (f) { fprintf(f, "P6\n640 288\n255\n");
-            for (int y=0;y<288;y++) for(int x=0;x<640;x++){ uint32_t c=d.fb[y*640+x];
+            for (int k=0;k<288*640;k++){ uint32_t c=d.fb[k];
               unsigned char px[3]={(c>>16)&0xff,(c>>8)&0xff,c&0xff}; fwrite(px,1,3,f);} fclose(f);} } }
         free(iq);
     }
@@ -951,6 +1020,125 @@ int main(int argc, char **argv)
             fprintf(stderr, "FAIL TEST17 vertical shift %+d\n", best);
             failures++;
         }
+        free(iq);
+    }
+
+    /* Test 18: measured line length separates PAL from NTSC without trusting
+     * the configured geometry.  PAL is 983.04 samples/line at 15.36 MSPS and
+     * NTSC 976.21; line_avg_x100 must land on 98304 / 97621 (+-40 = 0.04 %). */
+    {
+        static uint32_t ref_flat[640 * 288];
+        for (int y = 0; y < 288; y++)
+            for (int x = 0; x < 640; x++)
+                ref_flat[y * 640 + x] = 0xff000000u | (uint32_t)(40 + (y & 7) * 20) << 16;
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_pal_fm_iq(ref_flat, 15360000u, 16, 30.0f, 0.0f,
+                                           4000000.0f, 1, &nsamp);
+        fm_cvbs_demod_t d;
+        fm_cvbs_init(&d, 15360000u, 1);
+        fm_cvbs_process_i16(&d, iq, nsamp);
+        int pal_ok = (d.line_avg_x100 >= 98264u && d.line_avg_x100 <= 98344u);
+        printf("TEST18 PAL LINE LENGTH:              lines=%u avg_x100=%u (want 98304) %s\n",
+               d.line_n, d.line_avg_x100, pal_ok ? "ok" : "FAIL");
+        if (!pal_ok) { fprintf(stderr, "FAIL TEST18 pal line_avg=%u\n", d.line_avg_x100); failures++; }
+        free(iq);
+
+        iq = synthesize_ntsc_fm_iq(ref_flat, 15360000u, 18, 30.0f, 0.0f,
+                                   4000000.0f, 1, &nsamp);
+        fm_cvbs_init(&d, 15360000u, 1);
+        fm_cvbs_process_i16(&d, iq, nsamp);
+        int ntsc_ok = (d.line_avg_x100 >= 97581u && d.line_avg_x100 <= 97661u);
+        printf("TEST19 NTSC LINE LENGTH:             lines=%u avg_x100=%u (want 97621) %s\n",
+               d.line_n, d.line_avg_x100, ntsc_ok ? "ok" : "FAIL");
+        if (!ntsc_ok) { fprintf(stderr, "FAIL TEST19 ntsc line_avg=%u\n", d.line_avg_x100); failures++; }
+        free(iq);
+    }
+
+    /* Test 20: gap-tolerant flywheel.  Feed 4 ms windows separated by 56 ms of
+     * missing signal (the measured device duty) and compare the reconstructed
+     * field with and without keeping the row across the gap. */
+    {
+        static uint32_t ref_gap[640 * 288];
+        for (int y = 0; y < 288; y++)
+            for (int x = 0; x < 640; x++) {
+                int g = 30 + (((x / 40) + (y / 36)) & 1) * 180;
+                ref_gap[y * 640 + x] = 0xff000000u | ((uint32_t)g << 16) |
+                                       ((uint32_t)g << 8) | (uint32_t)g;
+            }
+        uint32_t nsamp = 0;
+        int16_t *iq = synthesize_pal_fm_iq(ref_gap, 15360000u, 40, 30.0f, 0.0f,
+                                           4000000.0f, 1, &nsamp);
+        const uint32_t win = 15360000u / 250u;         /* 4 ms */
+        const uint32_t gap = 15360000u / 1000u * 57u;  /* 57 ms missing: not a multiple of the 20 ms field, so the slice drifts */
+        double ps[4] = {0.0, 0.0, 0.0, 0.0};
+        double ps_best_field[4] = {0.0, 0.0, 0.0, 0.0};
+        for (int mode = 0; mode < 4; mode++) {
+            fm_cvbs_demod_t d;
+            fm_cvbs_init(&d, 15360000u, 1);
+            fm_cvbs_set_std(&d, CVBS_STD_PAL);
+            uint32_t off = 0, seq = 1;
+            int nwin = 0;
+            if (mode == 2) {
+                /* Control: continuous feed, no gaps at all. */
+                fm_cvbs_push_i16(&d, iq, nsamp, 1);
+                nwin = 1;
+            } else if (mode == 3) {
+                /* Control: same 4 ms chunking, but no missing samples. */
+                while (off + win <= nsamp) {
+                    fm_cvbs_set_gap(&d, 0u);
+                    fm_cvbs_push_i16(&d, iq + off, win, seq++);
+                    off += win;
+                    nwin++;
+                }
+            } else {
+                uint32_t prev_fields = 0;
+                double best_field_ps = 0.0;
+                while (off + win <= nsamp) {
+                    fm_cvbs_set_gap(&d, mode ? gap : 0u);
+                    fm_cvbs_push_i16(&d, iq + off, win, seq++);
+                    off += win + gap;
+                    nwin++;
+                    if (d.frames_completed != prev_fields) {
+                        prev_fields = d.frames_completed;
+                        double p = compute_luma_psnr_h(ref_gap, d.fb, 288);
+                        if (p > best_field_ps) best_field_ps = p;
+                    }
+                }
+                ps_best_field[mode] = best_field_ps;
+            }
+            ps[mode] = compute_luma_psnr_h(ref_gap, d.fb, 288);
+            /* A constant row offset destroys PSNR without losing data, so also
+             * report the best vertical shift and its PSNR. */
+            int best_shift = 0;
+            double best_ps = -1.0;
+            for (int sh = -8; sh <= 8; sh++) {
+                double se = 0.0;
+                int cnt = 0;
+                for (int y = 12; y < 276; y++) {
+                    int ry = y + sh;
+                    if (ry < 0 || ry >= 288) continue;
+                    for (int x = 0; x < 640; x++) {
+                        double a = (double)((d.fb[y * 640 + x] >> 16) & 0xffu);
+                        double b = (double)((ref_gap[ry * 640 + x] >> 16) & 0xffu);
+                        se += (a - b) * (a - b);
+                        cnt++;
+                    }
+                }
+                double mse = cnt ? se / cnt : 1e9;
+                double p = (mse <= 1e-9) ? 99.0 : 10.0 * log10(255.0 * 255.0 / mse);
+                if (p > best_ps) { best_ps = p; best_shift = sh; }
+            }
+            int rows = 0;
+            for (int y = 0; y < 288; y++) if (d.row_written[y]) rows++;
+            printf("TEST20 %-9s: windows=%d fields=%u rows=%d interp=%u psnr=%.2f dB (best field %.2f, best shift %+d -> %.2f)\n",
+                   mode == 2 ? "CONTINUOUS" : mode == 3 ? "CHUNKED" :
+                   mode ? "GAP-AWARE" : "RESET",
+                   nwin, d.frames_completed, rows, d.interp_rows, ps[mode],
+                   ps_best_field[mode], best_shift, best_ps);
+        }
+        /* Informational for now: the gap-aware path is NOT enabled in the
+         * daemon (it keeps the row but the interlaced half-line offset and the
+         * last-field metric still need work).  Print, do not fail. */
         free(iq);
     }
 

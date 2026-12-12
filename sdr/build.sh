@@ -39,12 +39,19 @@ if command -v clang >/dev/null 2>&1; then
         clang $AARCH64_FLAGS -o s2_usb3_ctl s2_usb3_ctl.c
         echo "Built s2_usb3_ctl ($(stat -c%s s2_usb3_ctl) bytes)"
     fi
+    if [ -f dji_vop_display.c ] && [ -f dji_vop_probe.c ]; then
+        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O2 -Wall -Wextra -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -o dji_vop_probe dji_vop_probe.c dji_vop_display.c
+    fi
     if [ -f s2_sdr_daemon.c ]; then
         # ODJI_PROFILE=1 adds per-stage timing (cpu_busy/cpu_canvas/loop_ms/in_mbps)
         # to analog.status; it costs two clock_gettime calls per analog iteration.
         PROFILE_FLAG=""
         [ -n "${ODJI_PROFILE:-}" ] && PROFILE_FLAG="-DODJI_PROFILE"
-        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -O3 -Wall -Wextra $PROFILE_FLAG -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
+        extra=()
+        if [[ "${ODJI_FAST_MATH:-0}" == 1 ]]; then extra+=(-ffast-math); fi
+        if [[ "${ODJI_LTO:-0}" == 1 ]]; then extra+=(-flto -fuse-ld=lld -Wl,-u,c_main); fi
+        if [[ -n "${ODJI_PGO:-}" ]]; then extra+=("-fprofile-instr-use=$ODJI_PGO"); fi
+        clang --target=aarch64-linux-gnu -mcpu=cortex-a53 -mtune=cortex-a55 -O3 -Wall -Wextra $PROFILE_FLAG ${extra[@]+"${extra[@]}"} -fno-stack-protector -ffreestanding -fno-builtin -nostdlib -static -Wl,--build-id=none -Wl,-z,noseparate-code -Wl,-z,max-page-size=4096 -o s2_sdr_daemon s2_sdr_daemon.c fm_cvbs_demod.c analog_routes.c
         echo "Built s2_sdr_daemon ($(stat -c%s s2_sdr_daemon) bytes)"
     fi
     if [ -f fm_cvbs_demod.c ]; then

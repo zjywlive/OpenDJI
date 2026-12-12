@@ -205,6 +205,20 @@ int main(void)
     odji_combine_i16(cbuf, 4096, cs, cout);
     CHECK(cout[0] == cbuf[0] && cout[1] == cbuf[1], "combine anti-phase output");
 
+    /* 90-degree phase offset, unequal amplitudes, independent DC offsets.
+     * The quadrature term must add in phase with the stronger lane. */
+    CHECK(odji_ant_parse("mrc") == ODJI_ANT_MRC, "MRC has its own mode");
+    for (int k = 0; k < 4096; k++) {
+        int i = (k & 1) ? 1000 : -1000, q = (k & 2) ? 1000 : -1000;
+        cbuf[4*k] = i + 17; cbuf[4*k+1] = q - 35;
+        cbuf[4*k+2] = -q / 2 + 11; cbuf[4*k+3] = i / 2 - 5;
+    }
+    odji_mrc_i16(cbuf, 4096, cout);
+    CHECK(cout[0] == -1000 && cout[1] == -1000 && cout[2] == 1000, "MRC phase and gain");
+    for (int k = 0; k < 4096; k++) cbuf[4*k] = cbuf[4*k+1] = 0;
+    odji_mrc_i16(cbuf, 4096, cout);
+    CHECK(cout[0] == 500 && cout[1] == -500, "MRC fallback when first lane is silent");
+
     if (fails) { printf("analog_routes host test: %d FAIL\n", fails); return 1; }
     printf("analog_routes host test: ALL PASS (%d modes, %d G3 pairs)\n",
            (int)ODJI_ANT_COUNT, g3p);

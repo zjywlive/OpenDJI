@@ -79,6 +79,7 @@ static const odji_ant_desc_t ANT_DESC[ODJI_ANT_COUNT] = {
     { 0x0au, 0u, 0x0au, "mimo13",   "MIMO13",   ODJI_ANT_ROLE_MIMO },
     { 0x0au, 0u, 0x0au, "div13",    "DIV13",    ODJI_ANT_ROLE_DIV },
     { 0x0au, 0u, 0x0au, "combine13","COMBINE13",ODJI_ANT_ROLE_COMBINE },
+    { 0x0cu, 0u, 0x0cu, "mrc",      "MRC",      ODJI_ANT_ROLE_COMBINE },
 };
 
 odji_ant_mode_t odji_ant_mode_from_mask(uint32_t mask, odji_ant_role_t role)
@@ -143,7 +144,6 @@ odji_ant_mode_t odji_ant_parse(const char *s)
     if (ar_ieq(s, "b") || ar_ieq(s, "chain1") || ar_ieq(s, "ant1")) return ODJI_ANT_ANT3;
     if (ar_ieq(s, "diversity") || ar_ieq(s, "sel")) return ODJI_ANT_DIV;
     if (ar_ieq(s, "both") || ar_ieq(s, "2x2") || ar_ieq(s, "pair")) return ODJI_ANT_MIMO;
-    if (ar_ieq(s, "mrc")) return ODJI_ANT_COMBINE;
     if (ar_ieq(s, "mimo23")) return ODJI_ANT_MIMO;
     if (ar_ieq(s, "div23")) return ODJI_ANT_DIV;
     if (ar_ieq(s, "combine23")) return ODJI_ANT_COMBINE;
@@ -429,4 +429,42 @@ int odji_div_choose(const int16_t *iq, uint32_t npairs,
     if (out_pow0) *out_pow0 = e0;
     if (out_pow1) *out_pow1 = e1;
     return (e1 > e0) ? 1 : 0;
+}
+
+static int16_t clip_sample(float x)
+{
+    return x > 32767 ? 32767 : x < -32768 ? -32768 : (int16_t)x;
+}
+
+/* Estimate the relative complex channel from a common window. With equal
+ * noise on both receivers, conjugate channel weights approximate MRC. Use
+ * the stronger lane as reference so a silent lane contributes zero. */
+void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out)
+{
+    if (!iq || !out || !npairs) return;
+    uint32_t n = npairs > 8192u ? 8192u : npairs;
+    int32_t dc[4] = {0};
+    for (uint32_t k = 0; k < n; k++)
+        for (int j = 0; j < 4; j++) dc[j] += iq[4u*k + j];
+    for (int j = 0; j < 4; j++) dc[j] /= (int32_t)n;
+    int64_t power0 = 0, power1 = 0, re = 0, im = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        int64_t i = iq[4u*k] - dc[0], q = iq[4u*k+1] - dc[1];
+        int64_t u = iq[4u*k+2] - dc[2], v = iq[4u*k+3] - dc[3];
+        power0 += i*i + q*q;
+        power1 += u*u + v*v;
+        re += i*u + q*v;
+        im += q*u - i*v;
+    }
+    unsigned a = power0 >= power1 ? 0 : 2, b = 2 - a;
+    float power = (float)(a ? power1 : power0);
+    float x = power ? (float)re / power : 0;
+    float y = power ? (float)(a ? -im : im) / power : 0;
+    float scale = 1.0f / (1.0f + x*x + y*y);
+    for (uint32_t k = 0; k < npairs; k++, iq += 4) {
+        float i = iq[a] - dc[a], q = iq[a+1] - dc[a+1];
+        float u = iq[b] - dc[b], v = iq[b+1] - dc[b+1];
+        out[2u*k]   = clip_sample((i + x*u - y*v) * scale);
+        out[2u*k+1] = clip_sample((q + y*u + x*v) * scale);
+    }
 }

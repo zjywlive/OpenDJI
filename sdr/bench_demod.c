@@ -63,6 +63,18 @@ int main(void)
     printf("decode_scanline : %7.2f ms / 240-line field  (%.1f ns/px)\n",
            best / 200.0, best * 1e6 / (200.0 * 240 * 640));
 
+    /* Luma-only path (colour killed / weak signal): the split loop. */
+    d.enable_color = 0;
+    best = 1e9;
+    for (int r = 0; r < REPS; r++) {
+        double t0 = now_ms();
+        for (int k = 0; k < NL; k++) { d.cur_line = 20 + (k % 240); fm_cvbs_decode_line_test(&d); }
+        double dt = now_ms() - t0;
+        if (dt < best) best = dt;
+    }
+    printf("decode (luma)   : %7.2f ms / 240-line field  (%.1f ns/px)\n",
+           best / 200.0, best * 1e6 / (200.0 * 240 * 640));
+
     /* ---- baseband only (phase bytes) ---- */
     int8_t *ph = malloc(nsamp);
     for (uint32_t i = 0; i < nsamp; i++) ph[i] = (int8_t)((i * 37u) & 0x7fu) - 64;

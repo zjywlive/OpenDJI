@@ -10,6 +10,7 @@
 #   ODJI_TARGET=g3 ./sdr/analog_matrix.sh  # G3, all 23 choices (4 singles + 6 pairs x 3 roles + auto)
 #   ODJI_ANT_FULL=1 ./sdr/analog_matrix.sh # also probe G3-only modes on N3 (fallback check)
 #   ODJI_FREQ=5658 ODJI_SECS=6 ./sdr/analog_matrix.sh
+#   ODJI_DIR=/data/local/odji ./sdr/analog_matrix.sh
 #
 # Output: CSV (default /tmp/odji-analog-matrix.csv) + a printed table.
 
@@ -21,7 +22,8 @@ FREQ="${ODJI_FREQ:-5805}"
 SECS="${ODJI_SECS:-4}"
 TRIES="${ODJI_MATCH_TRIES:-20}"
 OUT="${ODJI_MATRIX_OUT:-/tmp/odji-analog-matrix.csv}"
-DIR="/data/local/tmp/odji"
+DIR="${ODJI_DIR:-/data/local/tmp/odji}"
+[[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "/$DIR/" != */../* ]] || { echo "Invalid ODJI_DIR" >&2; exit 2; }
 
 # AP8 last: it is the most CPU/AXI-sensitive route and can reset the AP.
 ROUTES="${ODJI_ROUTES:-host16 host16raw host8 raw}"

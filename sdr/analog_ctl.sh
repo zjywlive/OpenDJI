@@ -2,7 +2,7 @@
 # analog_ctl.sh — small host-side toggle for the live analog daemon.
 #
 #   ./sdr/analog_ctl.sh route host16|host16raw|host8|ap8|raw
-#   ./sdr/analog_ctl.sh antenna auto|ant2|ant3|rx0|rx1|mimo|div|combine|mimo01..13|div01..13|combine01..13
+#   ./sdr/analog_ctl.sh antenna auto|ant2|ant3|rx0|rx1|mimo|div|combine|mrc|mimo01..13|div01..13|combine01..13
 #   ./sdr/analog_ctl.sh antenna 0x05|mask:0x05|div:0x05|combine:0x05
 #   ./sdr/analog_ctl.sh scan
 #   ./sdr/analog_ctl.sh survey           # every single chain + every pair
@@ -10,14 +10,16 @@
 #   ./sdr/analog_ctl.sh status
 #   ./sdr/analog_ctl.sh matrix [analog_matrix.sh args...]
 #
-# Writes only /data/local/tmp/odji/analog.cmd and reads analog.status.
+#   ./sdr/analog_ctl.sh fullscreen on|off  # default centered 2x, optional 3x
+#   ./sdr/analog_ctl.sh bridge on|off      # opt-in local menu dispatcher
 
 set -euo pipefail
 ADB="${ADB:-adb}"
-DIR="/data/local/tmp/odji"
+DIR="${ODJI_DIR:-/data/local/tmp/odji}"
+[[ "$DIR" =~ ^/[a-zA-Z0-9_./-]+$ && "/$DIR/" != */../* ]] || { echo "Invalid ODJI_DIR" >&2; exit 2; }
 
 usage() {
-    sed -n '2,13p' "$0"
+    sed -n '2,14p' "$0"
     exit 2
 }
 
@@ -61,6 +63,15 @@ case "$cmd" in
                 send "set-mode digital"
                 echo "mode -> digital"
                 ;;
+            *) usage ;;
+        esac
+        ;;
+    fullscreen|bridge)
+        flag=video-on
+        if [[ "$cmd" == bridge ]]; then flag=menu-bridge-on; fi
+        case "${1:-}" in
+            on) $ADB shell "touch $DIR/$flag" ;;
+            off) $ADB shell "rm -f $DIR/$flag" ;;
             *) usage ;;
         esac
         ;;

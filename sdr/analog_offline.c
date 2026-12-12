@@ -1,7 +1,7 @@
 /*
  * analog_offline.c — host-side decoder for the three live routes.
  *
- *   analog_offline host16 <in.iq>  <out.ppm> [rate_hz] [word]
+ *   analog_offline host16 <in.iq>  <out.ppm> [rate_hz] [word|mrc]
  *   analog_offline host8  <in.iq8> <out.ppm> [rate_hz]
  *   analog_offline ap8    <in.s8>  <out.ppm> [rate_hz]
  *
@@ -24,7 +24,7 @@ static uint8_t *read_file(const char *path, size_t *out_len)
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long n = ftell(f);
     if (n <= 0) { fclose(f); return NULL; }
-    rewind(f);
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     uint8_t *buf = (uint8_t *)malloc((size_t)n);
     if (!buf) { fclose(f); return NULL; }
     if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
@@ -54,8 +54,8 @@ int main(int argc, char **argv)
 {
     if (argc < 4) {
         fprintf(stderr,
-                "Usage: %s <host16|host8|ap8> <in> <out.ppm> [rate_hz] [word]\n"
-                "  host16: 2x2 int16 I/Q (8 B/pair), word 0/1\n"
+                "Usage: %s <host16|host8|ap8> <in> <out.ppm> [rate_hz] [word|mrc]\n"
+                "  host16: 2x2 int16 I/Q (8 B/pair), word 0/1 or mrc\n"
                 "  host8 : interleaved int8 I/Q (2 B/sample)\n"
                 "  ap8   : FM-S8 phase bytes (1 B/sample)\n", argv[0]);
         return 2;
@@ -77,17 +77,16 @@ int main(int argc, char **argv)
     fm_cvbs_init(&d, rate, 1);
     int fields = 0;
 
-    if (route == ODJI_ROUTE_HOST_I16) {
+    if (route == ODJI_ROUTE_HOST_I16 || route == ODJI_ROUTE_HOST_I16_RAW) {
+        if (len < 8 || len % 8 || len > UINT32_MAX) { free(buf); return 2; }
         uint32_t npairs = (uint32_t)(len / 8u);
-        int16_t *iq = (int16_t *)malloc((size_t)npairs * 4u + 4u);
-        if (!iq) { free(buf); return 1; }
-        const int16_t *s = (const int16_t *)buf;
-        for (uint32_t k = 0; k < npairs; k++) {
-            iq[2u * k + 0u] = s[4u * k + (word ? 2u : 0u)];
-            iq[2u * k + 1u] = s[4u * k + (word ? 3u : 1u)];
+        int16_t *s = (int16_t *)buf;
+        if (argc >= 6 && strcmp(argv[5], "mrc") == 0) {
+            odji_mrc_i16(s, npairs, s);
+            fields = fm_cvbs_process_i16(&d, s, npairs);
+        } else {
+            fields = fm_cvbs_process_i16_strided(&d, s + (word ? 2 : 0), npairs, 4, 0, 0);
         }
-        fields = fm_cvbs_process_i16(&d, iq, npairs);
-        free(iq);
     } else if (route == ODJI_ROUTE_HOST_I8) {
         fields = fm_cvbs_process_i8(&d, (const int8_t *)buf, (uint32_t)(len / 2u));
     } else { /* ODJI_ROUTE_AP_S8 */

@@ -7,6 +7,7 @@
  */
 
 #include "fm_cvbs_demod.h"
+#include <stddef.h>
 
 #define PI_F          3.14159265358979323846f
 #define TWO_PI_F      6.28318530717958647692f
@@ -65,6 +66,34 @@ static inline float fast_sinf(float x)
 static inline float fast_cosf(float x)
 {
     return fast_sinf(x + HALF_PI_F);
+}
+
+/* Fast log10 for telemetry (no libm): exponent + atanh series on the mantissa.
+ * Max error ~1e-4 over normal positive floats. */
+static inline float fast_log10f(float x)
+{
+    if (x <= 0.0f) return -99.0f;
+    union { float f; uint32_t i; } u = { x };
+    int e = (int)((u.i >> 23) & 0xffu) - 127;
+    u.i = (u.i & 0x007fffffu) | 0x3f800000u;   /* mantissa in [1,2) */
+    float m = u.f;
+    float t = (m - 1.0f) / (m + 1.0f);
+    float t2 = t * t;
+    float ln = 2.0f * t * (1.0f + t2 * (1.0f / 3.0f + t2 * (1.0f / 5.0f + t2 * (1.0f / 7.0f))));
+    return (float)e * 0.30102999566f + ln * 0.43429448190f;
+}
+
+/* Progressive chroma stage from the smoothed SNR, with hysteresis: improving a
+ * stage needs +2 dB, degrading happens at the threshold. */
+static int chroma_stage_for(float snr, int cur)
+{
+    const float thr[3] = { 20.0f, 15.0f, 10.0f };
+    int want = 3;
+    for (int i = 0; i < 3; i++) {
+        float t = thr[i] + ((i < cur) ? 2.0f : 0.0f);
+        if (snr >= t) { want = i; break; }
+    }
+    return want;
 }
 
 static inline int clamp_u8(float v)
@@ -189,6 +218,44 @@ void fm_cvbs_set_std(fm_cvbs_demod_t *d, cvbs_std_t std)
                           (std == CVBS_STD_PAL ? 15625.0f : 15734.2657f);
     d->out_h = (std == CVBS_STD_PAL) ? 288 : 240;
     fm_cvbs_apply_std(d);
+}
+
+void fm_cvbs_set_gap(fm_cvbs_demod_t *d, uint32_t missing_samples)
+{
+    d->gap_missing_samples = missing_samples;
+}
+
+/* Gap between two capture windows.  If the row is known, keep it: advance the
+ * field line by the number of lines that elapsed and stay placed, so the lines
+ * in this window land on their real rows instead of being staged and dropped.
+ * The H-sync phase still has to re-lock (the sub-line offset is unknown). */
+static void fm_cvbs_gap(fm_cvbs_demod_t *d)
+{
+    uint32_t missing = d->gap_missing_samples;
+    d->gap_missing_samples = 0u;
+    if (missing == 0u || d->line_unplaced) {
+        fm_cvbs_reset_line(d);
+        return;
+    }
+    const int is_pal = (d->detected_std == CVBS_STD_PAL);
+    const int field_len = is_pal ? 312 : 262;
+    float nls = d->nom_line_samples;
+    if (!(nls > 1.0f)) nls = (float)(d->sample_rate_hz ? d->sample_rate_hz : 15360000u) / 15625.0f;
+    int lines = (int)((float)missing / nls + 0.5f);
+    if (lines > 4 * field_len) lines %= field_len;
+    d->cur_line = (d->cur_line + lines) % field_len;
+    d->vsync_cooldown -= lines;
+    if (d->vsync_cooldown < 0) d->vsync_cooldown = 0;
+    d->stage_n       = 0;
+    d->stage_lost    = 0;
+    d->resync        = 1;
+    d->in_sync       = 0;
+    d->sync_run      = 0;
+    d->sync_int      = 0.0f;
+    d->line_len      = 0;
+    d->line_pos      = 0.0f;
+    d->prev_i        = 0;
+    d->prev_q        = 0;
 }
 
 void fm_cvbs_reset_line(fm_cvbs_demod_t *d)
@@ -439,6 +506,18 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
                                                         : (0.85f * d->colour_noise + 0.15f * noise_p);
             float n2 = d->colour_noise;
 
+            /* Real SNR estimate for telemetry and the progressive chroma stage:
+             * burst power against the noise power in the same window (the same
+             * units the gate uses).  Smoothed so the number is usable on air. */
+            if (noise_p > 1e-9f) {
+                float snr_lin = amp2 * (float)cn / (4.0f * noise_p);
+                if (snr_lin < 1.0f) snr_lin = 1.0f;
+                float snr_db = 10.0f * fast_log10f(snr_lin);
+                d->est_snr_db = (d->est_snr_db == 0.0f)
+                                    ? snr_db
+                                    : (0.9f * d->est_snr_db + 0.1f * snr_db);
+            }
+
             /* Gate on burst power against the measured noise, with hysteresis.
              * The burst estimate averages cn samples, so its noise power is
              * ~4 * noise / cn (two quadrature components), not noise itself. */
@@ -507,6 +586,57 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
      * to the clamped scalar path (rare, already-degraded lines only). */
     const int fast = d->px_lo_ok && (d->line_len >= d->px_min_len);
     const float *lb = d->line_buf;
+    /* First colour line after a mono stretch has no history: use full chroma. */
+    const int stage = (use_chroma && d->chroma_hist) ? d->chroma_stage : 0;
+    const int slot  = d->chroma_hist_idx;
+    /* Keep the high-SNR path free: only maintain the vertical history when a
+     * reduced-bandwidth stage is active (or about to become active). */
+    const int store_hist = (stage > 0 || d->chroma_stage > 0);
+
+    /* Luma-only path: no chroma IIR and no vertical history, so the per-pixel
+     * work is independent and the compiler can vectorise it.  Used whenever
+     * colour is off or the progressive stage has reached mono. */
+    if (!(use_chroma && stage < 3)) {
+        if (fast) {
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                int idx = d->px_idx[x];  float frac = d->px_frac[x];
+                int ip  = d->px_ip[x];   float fpf  = d->px_fpf[x];
+                int in_ = d->px_in[x];   float fnf  = d->px_fnf[x];
+                float raw = lb[idx] + frac * (lb[idx + 1] - lb[idx]);
+                float comp = (raw - blank_avg) * inv_video_span;
+                float rp = lb[ip] + fpf * (lb[ip + 1] - lb[ip]);
+                float rn = lb[in_] + fnf * (lb[in_ + 1] - lb[in_]);
+                float s_prev = (rp - blank_avg) * inv_video_span;
+                float s_next = (rn - blank_avg) * inv_video_span;
+                float y_val  = 0.5f * comp + 0.25f * (s_prev + s_next);
+                uint32_t g8 = (uint32_t)clamp_u8(y_val * 255.0f);
+                row[x] = 0xff000000u | (g8 << 16) | (g8 << 8) | g8;
+            }
+        } else {
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                float fpos = act_start + (float)x * step;
+                if (fpos < (float)sc_margin) fpos = (float)sc_margin;
+                if (fpos > (float)(d->line_len - sc_margin - 2))
+                    fpos = (float)(d->line_len - sc_margin - 2);
+                int idx = (int)fpos; float frac = fpos - (float)idx;
+                float fp = fpos - sc_half_f; int ip = (int)fp; float fpf = fp - (float)ip;
+                float fn = fpos + sc_half_f; int in_ = (int)fn; float fnf = fn - (float)in_;
+                float raw = lb[idx] + frac * (lb[idx + 1] - lb[idx]);
+                float comp = (raw - blank_avg) * inv_video_span;
+                float rp = lb[ip] + fpf * (lb[ip + 1] - lb[ip]);
+                float rn = lb[in_] + fnf * (lb[in_ + 1] - lb[in_]);
+                float s_prev = (rp - blank_avg) * inv_video_span;
+                float s_next = (rn - blank_avg) * inv_video_span;
+                float y_val  = 0.5f * comp + 0.25f * (s_prev + s_next);
+                uint32_t g8 = (uint32_t)clamp_u8(y_val * 255.0f);
+                row[x] = 0xff000000u | (g8 << 16) | (g8 << 8) | g8;
+            }
+        }
+        d->chroma_hist = 0;
+        d->chroma_stage = chroma_stage_for(d->est_snr_db, d->chroma_stage);
+        if (!d->line_unplaced) d->row_written[y] = 1;
+        return;
+    }
 
     for (int x = 0; x < CVBS_OUT_W; x++) {
         int idx, ip, in_;
@@ -538,7 +668,7 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
         float s_next = (rn - blank_avg) * inv_video_span;
         float y_val  = 0.5f * comp + 0.25f * (s_prev + s_next);
 
-        if (use_chroma) {
+        if (use_chroma && stage < 3) {
             float c_sig  = comp - y_val;
 
             /* Precomputed LO on a full line; a clamped line recomputes it. */
@@ -562,10 +692,27 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
             u_filt = 0.70f * u_filt + 0.30f * u_inst;
             v_filt = 0.70f * v_filt + 0.30f * v_inst;
 
+            /* Progressive chroma: average U/V over 2 or 4 lines as the SNR
+             * drops.  Keeps colour longer and removes chroma noise smoothly. */
+            float u_out = u_filt, v_out = v_filt;
+            if (stage == 1) {
+                u_out = 0.5f * (u_filt + d->u_hist[(slot + 3) & 3][x]);
+                v_out = 0.5f * (v_filt + d->v_hist[(slot + 3) & 3][x]);
+            } else if (stage == 2) {
+                u_out = 0.25f * (u_filt + d->u_hist[(slot + 3) & 3][x] +
+                                 d->u_hist[(slot + 2) & 3][x] + d->u_hist[(slot + 1) & 3][x]);
+                v_out = 0.25f * (v_filt + d->v_hist[(slot + 3) & 3][x] +
+                                 d->v_hist[(slot + 2) & 3][x] + d->v_hist[(slot + 1) & 3][x]);
+            }
+            if (store_hist) {
+                d->u_hist[slot][x] = u_filt;
+                d->v_hist[slot][x] = v_filt;
+            }
+
             /* YUV -> RGB (Rec.601) */
-            float r = (y_val + 1.140f * v_filt) * 255.0f;
-            float g = (y_val - 0.395f * u_filt - 0.581f * v_filt) * 255.0f;
-            float b = (y_val + 2.032f * u_filt) * 255.0f;
+            float r = (y_val + 1.140f * v_out) * 255.0f;
+            float g = (y_val - 0.395f * u_out - 0.581f * v_out) * 255.0f;
+            float b = (y_val + 2.032f * u_out) * 255.0f;
             row[x] = 0xff000000u |
                      ((uint32_t)clamp_u8(r) << 16) |
                      ((uint32_t)clamp_u8(g) << 8)  |
@@ -575,6 +722,13 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
             row[x] = 0xff000000u | (g8 << 16) | (g8 << 8) | g8;
         }
     }
+    if (use_chroma && stage < 3 && store_hist) {
+        d->chroma_hist_idx = (slot + 1) & 3;
+        d->chroma_hist = 1;
+    } else {
+        d->chroma_hist = 0;
+    }
+    d->chroma_stage = chroma_stage_for(d->est_snr_db, d->chroma_stage);
     if (!d->line_unplaced) d->row_written[y] = 1;
 }
 
@@ -596,6 +750,7 @@ void fm_cvbs_interp_test(fm_cvbs_demod_t *d)
 static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
 {
     int field_done = 0;
+    d->sample_pos++;
     const float fs = (float)d->sample_rate_hz;   /* used only on H/V-sync edges */
 
     /* 1-pole video LPF (~5.6 MHz) + dedicated LM1881-style sync-separator LPF (~450 kHz) */
@@ -684,6 +839,19 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
                 }
                 d->line_len = keep;
                 d->line_pos = (float)keep;
+                if (d->last_hsync_pos != 0u && d->sample_pos > d->last_hsync_pos) {
+                    uint64_t gap = d->sample_pos - d->last_hsync_pos;
+                    /* Drop a skipped line or a V-sync interval. */
+                    if (gap < (uint64_t)(d->nom_line_samples * 1.5f)) {
+                        d->line_sum += gap;
+                        if (++d->line_n >= 4096u) {
+                            d->line_avg_x100 = (uint32_t)((d->line_sum * 100u) / d->line_n);
+                            d->line_sum = 0u;
+                            d->line_n = 0u;
+                        }
+                    }
+                }
+                d->last_hsync_pos = d->sample_pos;
                 d->cur_line++;
                 d->hsync_count++;
                 d->hsync_locked = 1;
@@ -694,6 +862,11 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
         /* Broad V-sync pulse detection (>= 13.5 us continuous sync) */
         if (d->sync_run >= vsync_s && d->vsync_cooldown == 0) {
             d->vsync_count++;
+            if (d->last_vsync_pos != 0u && d->sample_pos > d->last_vsync_pos) {
+                uint64_t gap = d->sample_pos - d->last_vsync_pos;
+                d->vsync_gap_samples = (gap > 0xffffffffu) ? 0xffffffffu : (uint32_t)gap;
+            }
+            d->last_vsync_pos = d->sample_pos;
             if (d->line_unplaced) {
                 /* A window boundary left the row unknown: place the staged tail of the
                  * field that just ended, backwards from this V-sync. */
@@ -785,18 +958,28 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
     return field_done;
 }
 
-int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count)
+static inline int32_t subtract_dc(int16_t sample, int32_t dc)
 {
+    int64_t v = (int64_t)sample - dc;
+    return v < INT16_MIN ? INT16_MIN : v > INT16_MAX ? INT16_MAX : (int32_t)v;
+}
+
+int fm_cvbs_process_i16_strided(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count,
+                                uint32_t stride_i16, int32_t dc_i, int32_t dc_q)
+{
+    if (stride_i16 < 2u) stride_i16 = 2u;
     int fields = 0;
     int32_t pi = d->prev_i;
     int32_t pq = d->prev_q;
     const float sign = d->invert_fm ? -1.0f : 1.0f;
 
     for (uint32_t n = 0; n < count; n++) {
-        int32_t ci = iq[2u * n];
-        int32_t cq = iq[2u * n + 1u];
+        const int16_t *pair = iq + (size_t)n * stride_i16;
+        int32_t ci = subtract_dc(pair[0], dc_i);
+        int32_t cq = subtract_dc(pair[1], dc_q);
         float cross = (float)(pi * cq - pq * ci);
-        float dot   = (float)(pi * ci + pq * cq);
+        /* Two consecutive (-32768, -32768) pairs have dot product 2^31. */
+        float dot   = (float)((int64_t)pi * ci + (int64_t)pq * cq);
         pi = ci;
         pq = cq;
         float df = sign * fast_atan2f(cross, dot);
@@ -805,6 +988,11 @@ int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count)
     d->prev_i = pi;
     d->prev_q = pq;
     return fields;
+}
+
+int fm_cvbs_process_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count)
+{
+    return fm_cvbs_process_i16_strided(d, iq, count, 2u, 0, 0);
 }
 
 int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count)
@@ -840,6 +1028,32 @@ int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t c
         fields += process_baseband_sample(d, df);
     }
     return fields;
+}
+
+/* Shared continuity gate for the push_* wrappers. */
+static void fm_cvbs_push_gap(fm_cvbs_demod_t *d, uint32_t seq)
+{
+    if (!d->seq_valid || seq != d->last_seq + 1u) fm_cvbs_gap(d);
+    d->last_seq = seq;
+    d->seq_valid = 1;
+}
+
+int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint32_t seq)
+{
+    fm_cvbs_push_gap(d, seq);
+    return fm_cvbs_process_i16(d, iq, count);
+}
+
+int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq)
+{
+    fm_cvbs_push_gap(d, seq);
+    return fm_cvbs_process_i8(d, iq, count);
+}
+
+int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count, uint32_t seq)
+{
+    fm_cvbs_push_gap(d, seq);
+    return fm_cvbs_process_phase_i8(d, phase, count);
 }
 
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px)

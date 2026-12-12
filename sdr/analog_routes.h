@@ -42,6 +42,7 @@ typedef enum {
     ODJI_ANT_MIMO13 = 20,    /* 0x0a RX1+ANT3, G3 */
     ODJI_ANT_DIV13 = 21,     /* 0x0a RX1+ANT3, G3 */
     ODJI_ANT_COMBINE13 = 22, /* 0x0a RX1+ANT3, G3 */
+    ODJI_ANT_MRC = 23,       /* ANT2+ANT3, complex weighted HOST16 */
     ODJI_ANT_COUNT
 } odji_ant_mode_t;
 
@@ -132,6 +133,9 @@ int odji_pair_stats(const int16_t *iq, uint32_t npairs,
  * full per-sample MRC (which would need calibrated phase/gain per chain). */
 int  odji_combine_sign(const int16_t *iq, uint32_t npairs, int32_t *out_dot);
 void odji_combine_i16(const int16_t *iq, uint32_t npairs, int sign, int16_t *out_iq);
+
+/* Coherent dual-lane estimate with complex weights and DC removal. */
+void odji_mrc_i16(const int16_t *iq, uint32_t npairs, int16_t *out_iq);
 
 /* True if the mode captures a two-chain pair (any MIMO/ DIV/COMBINE xx). */
 int odji_ant_is_pair(odji_ant_mode_t mode);
