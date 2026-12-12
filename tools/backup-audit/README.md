@@ -33,6 +33,28 @@ python3 tools/backup-audit/backup_audit.py restore "$archive" "$HOME/OpenDJI-dri
 - 恢复时去掉一层包根目录，保留两份清单，不继承可执行权限。请预留约一个 ZIP 大小的空间。逐文件读回复核，出错时尝试清理本次创建的目录。强制中断或断电可能留下不完整目录。仅以退出码 0 和 `PASS` 为成功，1 表示打包、校验或恢复失败，2 表示命令参数错误。
 - 本演练只验证文件内容。报告包不含 Git 历史，也不验证 Git 仓库可用性或设备恢复能力。
 
+## 离线比较两份备份
+
+在 `work/` 根目录运行。此示例使用交接记录中两轮备份各自的可信大小和 SHA-256。比较本地报告包时替换两组路径、大小和摘要。
+
+```sh
+python3 -B tools/backup-audit/backup_audit.py diff \
+  ../outputs/OpenDJI_Disaster_Backup_2026-12-10.zip \
+  ../outputs/OpenDJI_Updated_Lines_Backup_2026-12-11.zip \
+  --old-bytes 188227326 --old-sha256 8416dfe238dba453b00dabfca19270ee113a6b6f1336e032b35b8701886af730 \
+  --new-bytes 571577443 --new-sha256 c215561218b03360bcc7c457c97489c5a9005f514a87a38a2f922898a197d844
+```
+
+两份 ZIP 均通过完整校验后，`diff` 才在标准输出打印一份 JSON，退出码为 0。校验失败时退出码为 1，错误写入标准错误，标准输出为空。比较过程不解压到磁盘。报告可通过 shell 重定向保存到新的 JSON 文件。
+
+- `schema` 为 1，`status` 为 `PASS`。`old` 和 `new` 分别记录文件名、字节数和 SHA-256。
+- `counts` 给出新增（`added`）、移除（`removed`）、修改（`modified`）、不变（`unchanged`）的文件数。按清单相对路径精确匹配，同路径按内容 SHA-256 比较。忽略外层目录名和两份根清单，改名计为移除及新增。
+- `changes` 按路径排序，仅列出有变化的文件。每项含 `path`、`change`、`old_sha256` 和 `new_sha256`，缺失一侧为 `null`。
+
+两轮 Windows 备份收录范围不同，移除只表示新包缺少该路径。该结果无法说明远端是否删除了文件或分支。
+
+## 测试
+
 合成样本测试使用临时目录，无需真实灾备包。
 
 ```sh

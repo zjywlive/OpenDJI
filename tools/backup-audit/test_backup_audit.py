@@ -70,6 +70,50 @@ class BackupAuditTests(unittest.TestCase):
         self.assertEqual(self.audit(checksum="0" * 64), 1)
         self.assertFalse(self.target.exists())
 
+    def test_diff_ignores_package_root_and_manifest_formatting(self):
+        old = self.archive.read_bytes()
+        second = self.base / "second.zip"
+        with zipfile.ZipFile(self.archive) as source, zipfile.ZipFile(second, "w") as target:
+            for name in source.namelist():
+                content = source.read(name)
+                if name.endswith("/SHA256SUMS.txt"):
+                    content = content.replace(b"\r\n", b"\n")
+                target.writestr(name.replace("backup/", "second/"), content)
+        new = second.read_bytes()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(backup_audit.main([
+                "diff", str(self.archive), str(second), "--old-bytes", str(len(old)),
+                "--old-sha256", sha(old), "--new-bytes", str(len(new)), "--new-sha256", sha(new)]), 0)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["counts"], dict(added=0, removed=0, modified=0, unchanged=1))
+        self.assertEqual(result["changes"], [])
+
+    def test_diff_rejects_either_invalid_input_without_output(self):
+        valid = self.base / "valid.zip"
+        data = self.archive.read_bytes()
+        valid.write_bytes(data)
+        self.package(content=b"ABC")
+        damaged = self.archive.read_bytes()
+        for side in ("old", "new"):
+            for problem in ("bytes", "sha256", "internal", "truncated"):
+                with self.subTest(side=side, problem=problem):
+                    bad = {"internal": damaged, "truncated": data[:-22]}.get(problem, data)
+                    self.archive.write_bytes(bad)
+                    args = ["diff"]
+                    for role in ("old", "new"):
+                        archive = self.archive if role == side else valid
+                        content = archive.read_bytes()
+                        size = 1 if role == side and problem == "bytes" else len(content)
+                        checksum = "0" * 64 if role == side and problem == "sha256" else sha(content)
+                        args.extend([str(archive), f"--{role}-bytes", str(size),
+                                     f"--{role}-sha256", checksum])
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(backup_audit.main(args), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertTrue(err.getvalue().startswith("FAIL "))
+
     def test_manifest_and_members(self):
         for change in (dict(content=b"ABC"), dict(content=b"abc!"), dict(bad_sums=True),
                        dict(total_bytes=0), dict(file_count=2), dict(schema=2),
@@ -151,6 +195,35 @@ class PackTests(unittest.TestCase):
             if path.is_file():
                 self.assertEqual((restored / path.relative_to(self.source)).read_bytes(),
                                  path.read_bytes())
+
+    def test_diff_reports_verified_relative_paths(self):
+        stable = self.source / "不变.txt"
+        stable.write_bytes(b"same")
+        removed = self.source / "old.md"
+        removed.write_bytes(b"move")
+        self.run_cli("pack", self.source, self.archive)
+        old = self.archive.read_bytes()
+        removed.rename(self.source / "new.md")
+        self.report.write_bytes(b"HELLO")
+        second = self.base / "second.zip"
+        self.run_cli("pack", self.source, second)
+        new = second.read_bytes()
+        with patch.object(backup_audit, "restore") as restore:
+            result = json.loads(self.run_cli(
+                "diff", self.archive, second, "--old-bytes", len(old),
+                "--old-sha256", sha(old).upper(), "--new-bytes", len(new), "--new-sha256", sha(new)))
+            restore.assert_not_called()
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["old"], dict(name=self.archive.name, bytes=len(old), sha256=sha(old)))
+        self.assertEqual(result["new"], dict(name=second.name, bytes=len(new), sha256=sha(new)))
+        self.assertEqual(result["counts"], dict(added=1, removed=1, modified=1, unchanged=1))
+        self.assertEqual(result["changes"], [
+            dict(path="new.md", change="added", old_sha256=None, new_sha256=sha(b"move")),
+            dict(path="old.md", change="removed", old_sha256=sha(b"move"), new_sha256=None),
+            dict(path="report.md", change="modified", old_sha256=sha(b"hello"), new_sha256=sha(b"HELLO")),
+        ])
+        self.assertEqual(self.archive.read_bytes(), old)
+        self.assertEqual(second.read_bytes(), new)
 
     def test_rejects_unsafe_sources(self):
         for name in (".env", ".git", "credentials.json", "private.txt", "cookies.csv",

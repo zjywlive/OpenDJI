@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · Offline playback and comparison
+
+- Offline replay reads bounded blocks and keeps the last synchronized field, including when a capture ends mid-field. The 2x2 alias selects MIMO.
+- Full-screen display drops superseded frames when both producers update. The display backend checks ARGB and NV12 input strides before acquiring a buffer.
+- The receiver report now compares saved route and antenna CSV files. Video latency reports validate timestamps and match each lens transition at most once.
+- The backup audit tool compares verified archives by relative path and SHA-256 without extracting them.
+
 ## Unreleased · Recovery and recording
 
 - A streaming sequence break of unknown length or a gap across fields now requires a fresh vertical boundary before reporting a complete field.

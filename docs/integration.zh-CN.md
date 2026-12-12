@@ -2,6 +2,15 @@
 
 本地版本从 zjywlive/OpenDJI 的 main（`d796a45a8c`）起步。2026 年 12 月 12 日核对了 65 个可访问的 GitHub 仓库、86 个分支、35 个不同的分支头。xxxavailabe/OpenDJI 返回 404，未推断它的最新状态。Codeberg 和 GitHub 上的 AnalG3N 提交一致。多条历史没有共同祖先，按功能和文件移植，保留原有模式和分支历史。
 
+## 从离线数据开始
+
+| 你手里的数据 | 可以做什么 |
+|---|---|
+| HOST16、HOST8 或 AP8 采样 | [分块回放](../sdr/OFFLINE.zh-CN.md)导出最后一个完整同步场。未同步时不会写黑图占用文件名 |
+| 一组接收试验 CSV | [试验对比](../tools/receiver-report/README.md)按路由和天线逐项列出画布更新、停更、错配和缺失读数。来自不同试验的行独立判断 |
+| 同时拍到参考区和镜片的录像 | [延迟分析](../extras/analg3n/tools/LATENCY.zh-CN.md)检查时间戳，每个镜片变化只匹配一次，输出 HTML 和 JSON |
+| 两份已知大小和 SHA-256 的灾备包 | [离线差异清单](../tools/backup-audit/README.md)分别校验两包，按相对路径和内容摘要统计，保留两份原件 |
+
 ## 本轮可用功能
 
 | 方向 | 改动与验证入口 |
@@ -53,4 +62,4 @@ python3 -B tools/safe-restore/safe_restore.py selftest
 make -C extras/analg3n test
 ```
 
-完整菜单的 `make -C mods check-host` 需要 Linux 输入头文件。macOS 可运行上述主机用例。接收守护进程的普通版和性能统计版通过 AArch64 静态链接。未验证完整 Android NDK 构建、安装、眼镜运行、设备写回、端到端时延及实机图像质量。装有 Pillow 和 FFmpeg 时可另运行 `make -C extras/analg3n test-mirror`。
+完整菜单的 `make -C mods check-host` 需要 Linux 输入头文件。macOS 可运行上述主机用例。接收守护进程的普通版和性能统计版通过 AArch64 静态链接。未验证完整 Android NDK 构建、安装、眼镜运行、设备写回、端到端时延及实机图像质量。装有 Pillow 和 FFmpeg 时可另运行 `make -C extras/analg3n test-mirror`。装有 NumPy 时可运行 `make -C extras/analg3n test-latency` 验证合成延迟和异常处理。

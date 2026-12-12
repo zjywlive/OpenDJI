@@ -1,4 +1,4 @@
-"""离线创建、检查和恢复 OpenDJI schema 1 数据包。"""
+"""离线创建、检查、比较和恢复 OpenDJI schema 1 数据包。"""
 
 import argparse
 import hashlib
@@ -219,12 +219,55 @@ def pack(source, target):
     print(f"PASS bytes={size} sha256={sha} files={len(entries)}")
 
 
+def verify(path, size, checksum, target=None):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"{path} 必须是普通文件")
+    with path.open("rb") as stream:
+        if digest(stream) != (size, checksum.lower()):
+            raise ValueError(f"{path} ZIP 大小或 SHA-256 不符")
+        with zipfile.ZipFile(stream) as archive:
+            files, expected, total = check(archive)
+            if target is not None:
+                restore(archive, files, expected, target)
+    del expected[INVENTORY], expected[SUMS]
+    return expected, total
+
+
+def diff(args):
+    old, _ = verify(args.old, args.old_bytes, args.old_sha256)
+    new, _ = verify(args.new, args.new_bytes, args.new_sha256)
+    counts = dict(added=0, removed=0, modified=0, unchanged=0)
+    changes = []
+    for path in sorted(old.keys() | new.keys()):
+        before, after = old.get(path), new.get(path)
+        if before == after:
+            counts["unchanged"] += 1
+            continue
+        if before is None:
+            kind = "added"
+        elif after is None:
+            kind = "removed"
+        else:
+            kind = "modified"
+        counts[kind] += 1
+        changes.append(dict(path=path, change=kind, old_sha256=before, new_sha256=after))
+    return dict(schema=1, status="PASS",
+                old=dict(name=args.old.name, bytes=args.old_bytes, sha256=args.old_sha256.lower()),
+                new=dict(name=args.new.name, bytes=args.new_bytes, sha256=args.new_sha256.lower()),
+                counts=counts, changes=changes)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("pack")
     command.add_argument("source", type=Path)
     command.add_argument("archive", type=Path)
+    command = commands.add_parser("diff", help="校验两份备份并输出文件差异 JSON")
+    for side in ("old", "new"):
+        command.add_argument(side, type=Path)
+        command.add_argument(f"--{side}-bytes", type=int, required=True)
+        command.add_argument(f"--{side}-sha256", required=True)
     for name in ("verify", "restore"):
         command = commands.add_parser(name)
         command.add_argument("archive", type=Path)
@@ -234,19 +277,13 @@ def main(argv=None):
         command.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
     try:
-        if hasattr(args, "source"):
+        if args.command == "pack":
             pack(args.source, args.archive)
-            return 0
-        if not stat.S_ISREG(args.archive.lstat().st_mode):
-            raise ValueError("备份必须是普通文件")
-        with args.archive.open("rb") as stream:
-            if digest(stream) != (args.bytes, args.sha256.lower()):
-                raise ValueError("ZIP 大小或 SHA-256 不符")
-            with zipfile.ZipFile(stream) as archive:
-                files, expected, total = check(archive)
-                if hasattr(args, "target"):
-                    restore(archive, files, expected, args.target)
-        print(f"PASS 清单文件 {len(files) - 2} 个，合计 {total} 字节")
+        elif args.command == "diff":
+            print(json.dumps(diff(args), ensure_ascii=False, indent=2))
+        else:
+            expected, total = verify(args.archive, args.bytes, args.sha256, getattr(args, "target", None))
+            print(f"PASS 清单文件 {len(expected)} 个，合计 {total} 字节")
         return 0
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, EOFError) as error:
         print(f"FAIL {error}", file=sys.stderr)
