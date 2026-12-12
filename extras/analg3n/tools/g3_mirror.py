@@ -336,29 +336,32 @@ class Mp4Recorder:
 
     def start(self, initial_jpeg: bytes | None = None) -> None:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.out_path.exists():
+        if os.path.lexists(self.out_path):
             raise FileExistsError(self.out_path)
         with self._lock:
             self._latest_jpeg = initial_jpeg
 
+        # Encode privately on the target volume, then publish without replacing a
+        # file that may have appeared while recording.
+        self._tmp_dir = Path(tempfile.mkdtemp(prefix="odji-rec-", dir=self.out_path.parent))
+        self._tmp_video = self._tmp_dir / "video.mp4"
         if self.audio_device is not None:
-            self._tmp_dir = Path(tempfile.mkdtemp(prefix="odji-audio-", dir=self.out_path.parent))
-            self._tmp_video = self._tmp_dir / "video.mp4"
             self._tmp_audio = self._tmp_dir / "audio.m4a"
-            v_target = self._tmp_video
-        else:
-            v_target = self.out_path
 
         vcmd = [
             self.ffmpeg_bin, "-n", "-hide_banner", "-loglevel", "error",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(self.fps), "-i", "pipe:0",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            str(v_target),
+            str(self._tmp_video),
         ]
-        self._vproc = subprocess.Popen(
-            vcmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
+        try:
+            self._vproc = subprocess.Popen(
+                vcmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except OSError:
+            self._tmp_dir.rmdir()
+            raise
 
         if self.audio_device is not None and self._tmp_audio is not None:
             sys_name = platform.system()
@@ -382,6 +385,7 @@ class Mp4Recorder:
         self.start_ts = time.monotonic()
         self.frames_written = 0
         self.active = True
+        self._feed_error = ""
         self._stop_evt.clear()
         self._thread = threading.Thread(target=self._feeder, daemon=True)
         self._thread.start()
@@ -391,25 +395,33 @@ class Mp4Recorder:
             self._latest_jpeg = jpeg_bytes
 
     def _feeder(self) -> None:
+        # close() can block while flushing a final buffered JPEG. Keep it
+        # under the same join deadline as writes, never in the UI thread.
+        assert self._vproc and self._vproc.stdin
+        pipe = self._vproc.stdin
         interval = 1.0 / float(self.fps)
         next_t = time.monotonic()
-        while not self._stop_evt.is_set():
-            with self._lock:
-                frame = self._latest_jpeg
-            if frame is not None and self._vproc and self._vproc.stdin:
-                try:
-                    self._vproc.stdin.write(frame)
+        try:
+            while not self._stop_evt.is_set():
+                with self._lock:
+                    frame = self._latest_jpeg
+                if frame is not None:
+                    pipe.write(frame)
                     self.frames_written += 1
-                except BrokenPipeError:
-                    break
-                except Exception:
-                    break
-            next_t += interval
-            sleep_s = next_t - time.monotonic()
-            if sleep_s > 0:
-                self._stop_evt.wait(sleep_s)
-            elif sleep_s < -0.5:
-                next_t = time.monotonic()
+                next_t += interval
+                sleep_s = next_t - time.monotonic()
+                if sleep_s > 0:
+                    self._stop_evt.wait(sleep_s)
+                elif sleep_s < -0.5:
+                    next_t = time.monotonic()
+        except OSError as exc:
+            self._feed_error = str(exc)
+        finally:
+            try:
+                pipe.close()
+            except OSError as exc:
+                self._feed_error = str(exc)
+            self._vproc.stdin = None
 
     def info(self) -> tuple[bool, float, int]:
         if not self.active:
@@ -429,21 +441,19 @@ class Mp4Recorder:
         self._stop_evt.set()
         if self._thread:
             self._thread.join(timeout=3.0)
+            if self._thread.is_alive() and self._vproc:
+                self._vproc.kill()
+                self._thread.join()
 
         verr = ""
         if self._vproc:
             try:
-                if self._vproc.stdin:
-                    self._vproc.stdin.flush()
-                    self._vproc.stdin.close()
-                    self._vproc.stdin = None
-            except Exception:
-                self._vproc.stdin = None
-            try:
                 _, err_b = self._vproc.communicate(timeout=15.0)
                 verr = err_b.decode("utf-8", "replace").strip()
-            except Exception:
+            except Exception as exc:
                 self._vproc.kill()
+                self._vproc.wait()
+                verr = str(exc)
 
         if self._aproc:
             try:
@@ -462,29 +472,36 @@ class Mp4Recorder:
                     self._aproc.wait(timeout=3.0)
                 except Exception:
                     self._aproc.kill()
+                    self._aproc.wait()
 
-        if self._tmp_video and self._tmp_audio:
-            if self._tmp_video.exists() and self._tmp_audio.exists() and self._tmp_audio.stat().st_size > 1024:
-                mux = subprocess.run([
+        assert self._tmp_dir and self._tmp_video and self._vproc
+        if not self.frames_written or self._vproc.returncode != 0 or self._feed_error:
+            if not self.frames_written and not self._tmp_audio:
+                self._tmp_video.unlink(missing_ok=True)
+                self._tmp_dir.rmdir()
+                return False, self.out_path, "no frames recorded"
+            return False, self.out_path, f"encoder failed: {verr or self._feed_error} (see {self._tmp_dir})"
+
+        video = self._tmp_video
+        try:
+            if self._tmp_audio:
+                if not self._aproc or self._aproc.returncode != 0 or not self._tmp_audio.is_file():
+                    return False, self.out_path, f"audio failed, preserved video in {self._tmp_dir}"
+                video = self._tmp_dir / "mux.mp4"
+                subprocess.run([
                     self.ffmpeg_bin, "-n", "-hide_banner", "-loglevel", "error",
                     "-i", str(self._tmp_video), "-i", str(self._tmp_audio),
+                    "-map", "0:v:0", "-map", "1:a:0",
                     "-c", "copy", "-shortest", "-movflags", "+faststart",
-                    str(self.out_path),
-                ], capture_output=True, text=True, timeout=30)
-                if mux.returncode != 0:
-                    return False, self.out_path, f"audio mux failed, preserved files in {self._tmp_dir}"
-                self._tmp_video.unlink(missing_ok=True)
-                self._tmp_audio.unlink(missing_ok=True)
-                self._tmp_dir.rmdir()
-            elif self._tmp_video.exists():
-                if self.out_path.exists():
-                    return False, self.out_path, f"file already exists, preserved video in {self._tmp_dir}"
-                self._tmp_video.rename(self.out_path)
-                self._tmp_audio.unlink(missing_ok=True)
-                self._tmp_dir.rmdir()
-
-        ok = self.out_path.exists() and self.out_path.stat().st_size > 0
-        return ok, self.out_path, verr
+                    str(video),
+                ], capture_output=True, timeout=30, check=True)
+            if not video.stat().st_size:
+                raise OSError("empty video")
+            os.link(video, self.out_path)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, self.out_path, f"{exc}, preserved files in {self._tmp_dir}"
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        return True, self.out_path, ""
 
 
 # ---- Native GPU Preview Window via ffplay (SDL2 + Metal) -------------------
@@ -613,14 +630,14 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
     return bytes(buf)
 
 
-def read_canvas(path: Path) -> tuple[int, bytes] | None:
+def read_canvas(path: Path, last_seq: int | None = None) -> tuple[int, bytes] | None:
     """Match the OpenDJI 64-byte header and reject torn or incomplete frames."""
     with path.open("rb", buffering=0) as f:
         header = f.read(64)
         if len(header) != 64:
             return None
         magic, w, h, seq, *rest = struct.unpack("<16I", header)
-        if (magic, w, h) != (0x5244534F, 640, 360) or (rest[5] == 1 and seq & 1):
+        if seq == last_seq or (magic, w, h) != (0x5244534F, 640, 360) or (rest[5] == 1 and seq & 1):
             return None
         pixels = f.read(640 * 360 * 4)
         f.seek(0)
@@ -647,23 +664,32 @@ class CanvasClient:
     def run(self):
         last = None
         count = 0
+        deadline = time.monotonic() + 1.0
+        self.ctrl.stats.set_status(False, "Waiting for OpenDJI canvas")
         while not self.ctrl.stop_evt.is_set():
+            reason = ""
             try:
-                frame = read_canvas(self.path)
-                if frame and frame[0] != last:
-                    start = time.monotonic()
-                    image = Image.frombytes("RGB", (640, 360), frame[1], "raw", "BGRX")
-                    out = io.BytesIO()
-                    image.save(out, format="JPEG", quality=self.ctrl.args.quality)
-                    jpg = out.getvalue()
-                    count += 1
-                    self.ctrl.stats.record_frame(count, 640, 360, len(jpg),
-                        int((time.monotonic() - start) * 1e6), count, FLAG_ANALOG)
-                    self.ctrl.on_frame(jpg, 640, 360)
-                    last = frame[0]
+                frame = read_canvas(self.path, last)
             except OSError as exc:
-                self.ctrl.stats.set_status(False, str(exc))
-                last = None
+                reason = f"{type(exc).__name__}: {exc.strerror}"
+                self.ctrl.stats.set_status(False, reason)
+                frame = None
+            if frame:
+                start = time.monotonic()
+                image = Image.frombytes("RGB", (640, 360), frame[1], "raw", "BGRX")
+                out = io.BytesIO()
+                image.save(out, format="JPEG", quality=self.ctrl.args.quality)
+                jpg = out.getvalue()
+                count += 1
+                self.ctrl.stats.record_frame(count, 640, 360, len(jpg),
+                    int((time.monotonic() - start) * 1e6), count, FLAG_ANALOG | FLAG_LIVE_PUSH)
+                self.ctrl.on_frame(jpg, 640, 360)
+                last = frame[0]
+                deadline = time.monotonic() + 1.0
+            elif time.monotonic() >= deadline:
+                self.ctrl.canvas_stalled(reason)
+                # MJPEG and ffplay may buffer the last frame until the next one.
+                deadline = time.monotonic() + 0.5
             self.ctrl.stop_evt.wait(1 / self.ctrl.args.fps)
 
 
@@ -831,7 +857,7 @@ async function poll(){
     const dot = document.getElementById('dot');
     dot.className = s.connected ? 'dot live' : 'dot';
     document.getElementById('status').textContent = s.connected
-      ? `LIVE ${s.width}x${s.height} • ${s.stream_fps} fps • enc ${s.encode_ms} ms • ${s.mbps} Mbps • ${s.keep_awake ? 'OLED AWAKE' : 'PROX'}`
+      ? `LIVE ${s.width}x${s.height} • ${s.stream_fps} fps • enc ${s.encode_ms} ms • ${s.mbps} Mbps • ${s.canvas ? 'CANVAS' : s.keep_awake ? 'OLED AWAKE' : 'PROX'}`
       : s.status_msg;
     const bRec = document.getElementById('bRec');
     bRec.textContent = s.recording ? '■ STOP REC (R)' : '● REC (R)';
@@ -841,7 +867,8 @@ async function poll(){
     const bHud = document.getElementById('bHud');
     bHud.textContent = s.show_debug ? 'HUD: ON (D)' : 'HUD: OFF (D)';
     bHud.className = s.show_debug ? 'on' : '';
-    document.getElementById('bRes').textContent = s.half_res ? '540P' : '1080P';
+    document.getElementById('bRes').textContent = s.canvas ? '360P' : s.half_res ? '540P' : '1080P';
+    document.getElementById('bRes').disabled = s.canvas;
   } catch(e){}
 }
 document.addEventListener('keydown', e => {
@@ -870,6 +897,7 @@ class MirrorController:
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
+        self._record_lock = threading.Lock()
         self._latest_raw: bytes | None = None
         self._latest_preview: bytes | None = None
         self._latest_res: tuple[int, int] = (1920, 1080)
@@ -888,26 +916,31 @@ class MirrorController:
         rec_info = rec.info() if rec else (False, 0.0, 0)
         st = self.stats.snapshot()
 
-        if self.show_debug:
+        hud = raw_jpeg
+        if self.show_debug or (rec and rec.active and rec.burn_debug):
             try:
-                preview_jpeg = composite_hud_jpeg(raw_jpeg, st, self.args.fps, rec_info)
+                hud = composite_hud_jpeg(raw_jpeg, st, self.args.fps, rec_info)
             except Exception:
-                preview_jpeg = raw_jpeg
-        else:
-            preview_jpeg = raw_jpeg
+                pass
+        self._publish(raw_jpeg, hud if self.show_debug else raw_jpeg, w, h,
+                      hud if self.args.burn_debug else raw_jpeg)
 
-        if rec and rec.active:
-            if rec.burn_debug and not self.show_debug:
-                try:
-                    rec.push_jpeg(composite_hud_jpeg(raw_jpeg, st, self.args.fps, rec_info))
-                except Exception:
-                    rec.push_jpeg(raw_jpeg)
-            elif rec.burn_debug:
-                rec.push_jpeg(preview_jpeg)
-            else:
-                rec.push_jpeg(raw_jpeg)
+    def canvas_stalled(self, reason: str = "") -> None:
+        self.stats.set_status(False, reason or "NO SIGNAL - waiting for a new canvas frame")
+        image = Image.new("RGB", (640, 360), (12, 17, 23))
+        draw = ImageDraw.Draw(image)
+        draw.text((320, 180), "NO SIGNAL", font=_load_mono_font(30),
+                  anchor="mm", fill=(255, 196, 85))
+        out = io.BytesIO()
+        image.save(out, format="JPEG")
+        slate = out.getvalue()
+        self._publish(None, slate, 640, 360, slate if self._latest_raw else None)
 
+    def _publish(self, raw_jpeg: bytes | None, preview_jpeg: bytes, w: int, h: int,
+                 recording_jpeg: bytes | None) -> None:
         with self._frame_cond:
+            if self.recorder and self.recorder.active and recording_jpeg:
+                self.recorder.push_jpeg(recording_jpeg)
             self._latest_raw = raw_jpeg
             self._latest_preview = preview_jpeg
             self._latest_res = (w, h)
@@ -926,12 +959,15 @@ class MirrorController:
         st["rec_mb"] = round(rec_b / (1024.0 * 1024.0), 1)
         st["show_debug"] = self.show_debug
         st["half_res"] = self.half_res
+        st["canvas"] = isinstance(self.client, CanvasClient)
         return st
 
     def wait_next_preview(self, last_rev: int, timeout: float = 0.5) -> tuple[int, bytes | None]:
         with self._frame_cond:
-            if self._frame_rev == last_rev and not self.stop_evt.is_set():
-                self._frame_cond.wait(timeout=timeout)
+            self._frame_cond.wait_for(
+                lambda: self._frame_rev != last_rev or self.stop_evt.is_set(), timeout)
+            if self._frame_rev == last_rev:
+                return last_rev, None
             return self._frame_rev, self._latest_preview
 
     def toggle_debug(self) -> str:
@@ -958,9 +994,13 @@ class MirrorController:
         if not src:
             return "No frame received yet"
         DEFAULT_CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
-        out = DEFAULT_CAPTURES_DIR / f"AnalG3N_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        out = DEFAULT_CAPTURES_DIR / f"AnalG3N_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
         im = Image.open(io.BytesIO(src))
-        im.save(out, format="PNG")
+        try:
+            with out.open("xb") as f:
+                im.save(f, format="PNG")
+        except OSError as exc:
+            return f"Snapshot failed: {exc}"
         msg = f"Saved snapshot: {out}"
         self.last_msg = msg
         return msg
@@ -968,14 +1008,10 @@ class MirrorController:
     def start_record(self, out_path: Path | None = None) -> str:
         if not self.ffmpeg_bin:
             return "ffmpeg not found in PATH"
-        if self.recorder and self.recorder.active:
-            return "Already recording"
         if out_path is None:
             DEFAULT_CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
             out_path = DEFAULT_CAPTURES_DIR / f"AnalG3N_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-        with self._lock:
-            seed = self._latest_raw
-        self.recorder = Mp4Recorder(
+        recorder = Mp4Recorder(
             ffmpeg_bin=self.ffmpeg_bin,
             out_path=out_path,
             fps=self.args.fps,
@@ -983,7 +1019,13 @@ class MirrorController:
             burn_debug=bool(self.args.burn_debug),
         )
         try:
-            self.recorder.start(initial_jpeg=seed)
+            with self._lock:
+                if self.stop_evt.is_set():
+                    return "Session closed"
+                if self.recorder and self.recorder.active:
+                    return "Already recording"
+                recorder.start(initial_jpeg=self._latest_raw)
+                self.recorder = recorder
         except OSError as error:
             self.last_msg = f"Record failed: {error}"
             return self.last_msg
@@ -992,9 +1034,10 @@ class MirrorController:
         return msg
 
     def stop_record(self) -> str:
-        if not self.recorder or not self.recorder.active:
-            return "Not recording"
-        ok, path, err = self.recorder.stop()
+        with self._record_lock:
+            if not self.recorder or not self.recorder.active:
+                return "Not recording"
+            ok, path, err = self.recorder.stop()
         if ok:
             mb = path.stat().st_size / (1024.0 * 1024.0)
             msg = f"Saved MP4: {path} ({mb:.2f} MB)"
@@ -1074,7 +1117,9 @@ class MirrorController:
                         msg = ctrl.toggle_res()
                     else:
                         msg = "unknown command"
-                    body = json.dumps({"ok": True, "msg": msg}).encode("utf-8")
+                    ok = msg.startswith(("Recording ->", "Saved MP4:", "Saved snapshot:",
+                                         "Debug HUD:", "Resolution:"))
+                    body = json.dumps({"ok": ok, "msg": msg}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -1097,8 +1142,9 @@ class MirrorController:
         self.stop_evt.set()
         with self._frame_cond:
             self._frame_cond.notify_all()
-        if self.recorder and self.recorder.active:
-            print(f"\n[REC] {self.stop_record()}", flush=True)
+        rec_message = self.stop_record()
+        if rec_message != "Not recording":
+            print(f"\n[REC] {rec_message}", flush=True)
         if self.viewer:
             self.viewer.stop()
         if self.client:
@@ -1211,7 +1257,7 @@ def run_interactive(args: argparse.Namespace, ffmpeg_bin: str | None,
                 s = ctrl.get_status_dict()
                 if s["connected"]:
                     rec_s = f" | ● REC {s['rec_time']} ({s['rec_mb']} MB)" if s["recording"] else ""
-                    awake = "OLED:ON" if s["keep_awake"] else "PROX"
+                    awake = "CANVAS" if s["canvas"] else "OLED:ON" if s["keep_awake"] else "PROX"
                     line = (
                         f"\r[LIVE] {s['width']}x{s['height']} | {s['stream_fps']:4.1f} fps | "
                         f"enc {s['encode_ms']:4.1f} ms | {s['mbps']:4.1f} Mbps | {awake} | "

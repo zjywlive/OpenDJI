@@ -88,15 +88,13 @@ static int read_frame(const char *path, odji_canvas_shm_t *dst)
     return ok;
 }
 
-static void capture(const char *path, int limit)
+static void capture(const char *path, int limit, odji_canvas_shm_t *snap)
 {
-    static odji_canvas_shm_t snap;
     static uint32_t last[ODJI_CANVAS_PIXELS];
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (!stopped && (!limit || frames < (uint32_t)limit)) {
-        if (read_frame(path, &snap)) memcpy(last, snap.pixels, sizeof last);
-        else if (!frames) { fprintf(stderr, "missing or incomplete canvas\n"); exit(1); }
+        if (!frames || read_frame(path, snap)) memcpy(last, snap->pixels, sizeof last);
         record(last);
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t ns = (int64_t)frames * 1000000000 / rate -
@@ -181,10 +179,16 @@ int main(int argc, char **argv)
         if (out == MAP_FAILED) fail("canvas mmap");
         close(fd);
     }
+    /* Keep the output name available for retry until the first snapshot is valid. */
+    static odji_canvas_shm_t snap;
+    if (src && !read_frame(src, &snap)) {
+        fprintf(stderr, "missing or incomplete canvas\n");
+        return 1;
+    }
     avi = fopen(argv[1], "wbx");
     if (!avi) fail(argv[1]);
     header(0);
-    if (src) capture(src, limit);
+    if (src) capture(src, limit, &snap);
     else decode(&cfg, out, wide);
     if (out) munmap(out, sizeof *out);
     finalize();

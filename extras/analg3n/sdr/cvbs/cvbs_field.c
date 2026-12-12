@@ -250,17 +250,23 @@ void cvbs_render_native_rows(const cvbs_t *d, uint32_t *dst, int stride, int r0,
 void cvbs_blit_640x360(const cvbs_t *d, uint32_t *dst, int aspect_16_9)
 {
     const int h = d->rows, p = d->il_score >= 2 ? d->par : 0;
-    const int ow = aspect_16_9 ? W : 480, ox = (W - ow) / 2;
     for (int y = 0; y < 360; y++) {
         uint32_t *o = dst + y * W;
         double fy = ((y + 0.5) * (2.0 * h) / 360.0 - 0.5 - p) * 0.5;   /* field row at this frame position */
         int y0 = (int)m_floor(fy), w8 = (int)((fy - y0) * 256.0);
         const uint32_t *A = d->fb + clampi(y0, 0, h - 1) * W, *B = d->fb + clampi(y0 + 1, 0, h - 1) * W;
-        for (int x = 0; x < W; x++) {
-            if (x < ox || x >= ox + ow) { o[x] = 0xff000000u; continue; }
-            double fx = (x - ox + 0.5) * (double)W / ow - 0.5;
-            int x0 = clampi((int)fx, 0, W - 2), wx = (int)((fx - x0) * 256.0);
-            o[x] = mix(mix(A[x0], A[x0 + 1], wx), mix(B[x0], B[x0 + 1], wx), w8);
+        if (aspect_16_9) {
+            for (int x = 0; x < W; x++) o[x] = mix(A[x], B[x], w8);
+        } else {
+            const int pad = (W - 480) / 2;
+            for (int x = 0; x < pad; x++) o[x] = o[W - 1 - x] = 0xff000000u;
+            /* 640 -> 480: each group of 4 source pixels gives 3 samples at 1/6, 1+1/2, 2+5/6.
+             * Truncate the horizontal weights to multiples of 1/256 before the vertical mix. */
+            for (int i = 0, x = pad; i < W; i += 4, x += 3) {
+                o[x]     = mix(mix(A[i], A[i + 1], 42), mix(B[i], B[i + 1], 42), w8);
+                o[x + 1] = mix(mix(A[i + 1], A[i + 2], 128), mix(B[i + 1], B[i + 2], 128), w8);
+                o[x + 2] = mix(mix(A[i + 2], A[i + 3], 213), mix(B[i + 2], B[i + 3], 213), w8);
+            }
         }
     }
 }

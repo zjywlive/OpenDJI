@@ -51,8 +51,44 @@ with tempfile.TemporaryDirectory() as folder:
     before = result.read_bytes()
     assert subprocess.run([build / 'video', result], input=b'', capture_output=True).returncode != 0
     assert result.read_bytes() == before
+    replay = build / 'cvbs_replay'
     bbd = root / 'recording.bbd'
-    bbd.write_bytes(struct.pack('<10I', 0x31444242, 0, raw.stat().st_size, *([0]*7)) + raw.read_bytes())
-    run(build / 'cvbs_replay', bbd, root, '-n', '1', '-t', stdout=subprocess.DEVNULL)
-    assert (root / 'native_000.ppm').read_bytes().startswith(b'P6 ')
+    samples = bytearray(raw.read_bytes())
+    # Straddle 16 KiB boundaries below and at the marker threshold, then
+    # span two whole chunks. Use an offset ring and a metadata record.
+    for start, count in [(33*16384-90, 255), (40*16384-1, 256),
+                         (58*16384-9, 38000), (len(samples)-256, 256)]:
+        samples[start:start+count] = (b'\x80\x7f' * count)[:count]
+    header = struct.pack('<IIQQI12x24x', 0x31444242, 0, len(samples), 123456789, 1)
+    bbd.write_bytes(header + samples)
+    for mode in ('serial', 'threaded'):
+        dest = root / mode
+        dest.mkdir()
+        stats = run(replay, bbd, dest, '-s', '1', '-n', '2', '-D',
+                    *(['-t'] if mode == 'threaded' else []), capture_output=True).stdout
+        assert b'marker gaps: 3\n' in stats, stats
+        assert b'deadline closes: 2' in stats and b'== 13 fields' in stats, stats
+        assert sorted(p.name for p in dest.iterdir()) == [
+            'field_001_p1.ppm', 'field_002_p0.ppm', 'native_001.ppm', 'native_002.ppm']
+        for image in dest.iterdir():
+            data = image.read_bytes()
+            assert data.startswith(b'P6 ') and data == (root / 'serial' / image.name).read_bytes()
+
+    def reject(*args):
+        result = subprocess.run([replay, bbd, root, *args], capture_output=True, timeout=10)
+        assert result.returncode == 1 and result.stderr, (args, result)
+
+    protected = root / 'native_000.ppm'
+    protected.write_bytes(b'keep')
+    reject('-t', '-n', '1')
+    assert protected.read_bytes() == b'keep' and not list(root.glob('field_*.ppm'))
+    for args in [('-d', '4'), ('-n', '-1'), ('-s', '2x'), ('-S', '201'), ('-s',), ('-x',)]:
+        reject(*args)
+    dense = (b'\x7f' * 256 + b'\0') * 4200
+    bbd.write_bytes(struct.pack('<IIQQ16x', 0x31444242, 0, len(dense), 0) + dense)
+    assert b'marker gaps: 4200\n' in run(replay, bbd, root, '-n', '0', capture_output=True).stdout
+    for malformed in [b'BBD1', header + samples[:-1],
+                      struct.pack('<IIQQ16x', 0x31444242, 0, 1, 2**64-1) + b'x']:
+        bbd.write_bytes(malformed)
+        reject('-n', '0')
     print('video integration: four decoder modes, canvas, AVI index, replay and overwrite protection passed')

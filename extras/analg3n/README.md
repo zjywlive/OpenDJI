@@ -2,9 +2,11 @@
 
 这组独立程序基于 AnalG3N 的 `a6c86166d28973ad95a734866a540ecffa6721be`，来源为 0x796935/AnalG3N 和 yi5/AnalG3N。保留 [GPL-3.0-or-later](LICENSE) 与[原 OpenDJI MIT 声明](LICENSE.MIT)。本目录于 2026 年 12 月 12 日加入 OpenDJI 画布读写、录像、离线回归测试、编译兼容和本机预览适配。默认 OpenDJI 程序不链接这些源文件。这里未使用预编译 payload，不能据此认定任何已发布安装包具备这些功能。
 
+[AVI 首帧检查](DVR.zh-CN.md) · [BBD1 分块回放](REPLAY.zh-CN.md) · [本机 MP4 与 OBS 预览](tools/MIRROR.zh-CN.md)
+
 ## 解码与录像
 
-在本目录运行 `make test` 编译独立程序并测试合成 NTSC、PAL、丢失行、噪声、运动和四种去隔行模式。检测到 FFmpeg 时还会解码校验 AVI。下面的示例使用本机已有的输入文件，输出文件名须尚未占用。
+在本目录运行 `make test` 编译独立程序并测试合成 NTSC、PAL、丢失行、噪声、运动和四种去隔行模式。检测到 FFmpeg 时还会解码校验 AVI。测试还会对照原算法逐字节比较 32 帧 BOB 缩放结果，列出 4∶3 与 16∶9 的单函数耗时。该数值无法直接换算成整机帧率。下面的示例使用本机已有的输入文件，输出文件名须尚未占用。
 
 ```sh
 build/video output.avi --deint 3 --publish preview.shm < capture.s8
@@ -19,7 +21,7 @@ build/cvbs_replay capture.bbd frames -n 8 -t
 
 ## 预览与分析
 
-`tools/g3_mirror.py` 使用 Pillow。MP4 录制需要 FFmpeg，桌面播放可用 ffplay。本地画布模式不需要 ADB。原有的实时镜像客户端依赖已获授权的兼容视频源。默认 OpenDJI 画布不提供该网络服务。
+`tools/g3_mirror.py` 使用 Pillow。MP4 录制需要 FFmpeg，桌面播放可用 ffplay。本地画布模式不需要 ADB。装有 Pillow 和 FFmpeg 时可用 `make test-mirror` 验证本机回环预览、断流恢复和 MP4 解码。原有的实时镜像客户端依赖已获授权的兼容视频源。默认 OpenDJI 画布不提供该网络服务。
 
 ```sh
 python3 tools/g3_mirror.py --canvas preview.shm --web
