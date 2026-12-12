@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · Receiver history and long recordings
+
+- Record a local status file for a fixed duration and review a timeline that separates source outages, signal loss and canvas stalls.
+- Correct vertical placement of the first complete field after an interlaced signal interruption. Test six resume phases for PAL and NTSC.
+- Split local MJPEG recordings into independently indexed AVI files with `--segment-frames`. Previously completed segments survive a later write failure.
+- Read at most eight RGB frames at a time for video latency analysis. The bars mode still retains a grayscale matrix for the entire clip.
+
 ## Unreleased · Offline playback and comparison
 
 - Offline replay reads bounded blocks and keeps the last synchronized field, including when a capture ends mid-field. The 2x2 alias selects MIMO.
