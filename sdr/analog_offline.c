@@ -10,51 +10,125 @@
  * FM-S8 phase bytes (127 codes == pi).  This is the offline companion to the
  * RAW route and to s2_usb3_ctl iq/stream/demods8 captures.
  */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "fm_cvbs_demod.h"
 #include "analog_routes.h"
 
-static uint8_t *read_file(const char *path, size_t *out_len)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if (n <= 0) { fclose(f); return NULL; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)n);
-    if (!buf) { fclose(f); return NULL; }
-    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
-    fclose(f);
-    *out_len = (size_t)n;
-    return buf;
-}
+/* Non-overlapping MRC windows, anchored at sample zero. Re-estimate on
+ * the final short window too. The demodulator stays live across windows. */
+enum { BLOCK_SAMPLES = 65536, MRC_PAIRS = 1048576 };
 
-static int write_ppm(const char *path, const fm_cvbs_demod_t *d)
+static int replay(FILE *f, odji_route_t route, int word, int mrc,
+                  fm_cvbs_demod_t *d, uint64_t *fields)
 {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    int h = d->out_h > 0 ? d->out_h : 240;
-    fprintf(f, "P6\n640 %d\n255\n", h);
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < 640; x++) {
-            uint32_t p = d->fb[y * 640 + x];
-            uint8_t rgb[3] = { (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
-            fwrite(rgb, 1, 3, f);
+    const size_t width = route == ODJI_ROUTE_AP_S8 ? 1 :
+                         route == ODJI_ROUTE_HOST_I8 ? 2 : 8;
+    const size_t capacity = width * (mrc ? MRC_PAIRS : BLOCK_SAMPLES);
+    struct stat st;
+    if (fstat(fileno(f), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size % width) {
+        fprintf(stderr, "expected a nonempty file of complete %zu-byte samples\n", width);
+        return 1;
+    }
+    int16_t *buf = malloc(capacity);
+    if (!buf) {
+        perror("allocate replay buffer");
+        return 1;
+    }
+    uint64_t remaining = st.st_size;
+    while (remaining) {
+        size_t bytes = remaining < capacity ? (size_t)remaining : capacity;
+        if (fread(buf, 1, bytes, f) != bytes) {
+            fprintf(stderr, "short read or input error\n");
+            free(buf);
+            return 1;
+        }
+        remaining -= bytes;
+        uint32_t n = (uint32_t)(bytes / width);
+        if (route == ODJI_ROUTE_HOST_I8)
+            *fields += fm_cvbs_process_i8(d, (const int8_t *)buf, n);
+        else if (route == ODJI_ROUTE_AP_S8)
+            *fields += fm_cvbs_process_phase_i8(d, (const int8_t *)buf, n);
+        else if (mrc) {
+            odji_mrc_i16(buf, n, buf);
+            *fields += fm_cvbs_process_i16(d, buf, n);
+        } else {
+            *fields += fm_cvbs_process_i16_strided(d, buf + 2 * word, n, 4, 0, 0);
         }
     }
-    fclose(f);
+    free(buf);
+    if (fgetc(f) != EOF || ferror(f)) {
+        fprintf(stderr, "input grew or read failed\n");
+        return 1;
+    }
     return 0;
+}
+
+/* A short final window can contain part of the next field. Only take a
+ * snapshot at a confirmed boundary, while the completed pixels are intact. */
+static struct {
+    uint32_t fb[CVBS_OUT_W * CVBS_OUT_H_MAX];
+    int height, color;
+    uint64_t count;
+} last;
+
+static void save_field(void *context)
+{
+    const fm_cvbs_demod_t *d = context;
+    last.height = d->out_h;
+    last.color = d->color_locked;
+    last.count++;
+    memcpy(last.fb, d->fb, sizeof(uint32_t) * CVBS_OUT_W * last.height);
+}
+
+static int write_ppm(const char *path)
+{
+    /* Publish only after a successful close. link never replaces an existing
+     * path, including the capture itself, hard links and dangling symlinks. */
+    char *tmp = malloc(strlen(path) + sizeof(".XXXXXX"));
+    if (!tmp) return -1;
+    sprintf(tmp, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); return -1; }
+    FILE *f = fdopen(fd, "wb");
+    int failed = 1;
+    if (f) {
+        int h = last.height;
+        failed = fprintf(f, "P6\n%d %d\n255\n", CVBS_OUT_W, h) < 0;
+        for (int y = 0; !failed && y < h; y++) {
+            uint8_t row[CVBS_OUT_W * 3];
+            for (int x = 0; x < CVBS_OUT_W; x++) {
+                uint32_t p = last.fb[y * CVBS_OUT_W + x];
+                row[3*x] = (uint8_t)(p >> 16);
+                row[3*x+1] = (uint8_t)(p >> 8);
+                row[3*x+2] = (uint8_t)p;
+            }
+            failed = fwrite(row, 1, sizeof(row), f) != sizeof(row);
+        }
+        if (ferror(f) || fflush(f)) failed = 1;
+        if (fclose(f)) failed = 1;
+        if (!failed) failed = link(tmp, path);
+    } else {
+        close(fd);
+    }
+    if (unlink(tmp)) perror("remove temporary PPM");
+    free(tmp);
+    return failed;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
+    if (argc < 4 || argc > 6) {
         fprintf(stderr,
-                "Usage: %s <host16|host8|ap8> <in> <out.ppm> [rate_hz] [word|mrc]\n"
+                "Usage: %s <host16|host8|ap8> <in> <new.ppm> [rate_hz] [0|1|mrc]\n"
                 "  host16: 2x2 int16 I/Q (8 B/pair), word 0/1 or mrc\n"
                 "  host8 : interleaved int8 I/Q (2 B/sample)\n"
                 "  ap8   : FM-S8 phase bytes (1 B/sample)\n", argv[0]);
@@ -65,43 +139,58 @@ int main(int argc, char **argv)
         fprintf(stderr, "unknown route '%s'\n", argv[1]);
         return 2;
     }
-    size_t len = 0;
-    uint8_t *buf = read_file(argv[2], &len);
-    if (!buf) { fprintf(stderr, "cannot read %s\n", argv[2]); return 1; }
-
-    uint32_t rate = (argc >= 5) ? (uint32_t)strtoul(argv[4], NULL, 0) : 0;
-    int word = (argc >= 6) ? atoi(argv[5]) : 0;
-    if (rate == 0) rate = (route == ODJI_ROUTE_HOST_I8) ? 7680000u : 15360000u;
-
-    fm_cvbs_demod_t d;
-    fm_cvbs_init(&d, rate, 1);
-    int fields = 0;
-
-    if (route == ODJI_ROUTE_HOST_I16 || route == ODJI_ROUTE_HOST_I16_RAW) {
-        if (len < 8 || len % 8 || len > UINT32_MAX) { free(buf); return 2; }
-        uint32_t npairs = (uint32_t)(len / 8u);
-        int16_t *s = (int16_t *)buf;
-        if (argc >= 6 && strcmp(argv[5], "mrc") == 0) {
-            odji_mrc_i16(s, npairs, s);
-            fields = fm_cvbs_process_i16(&d, s, npairs);
-        } else {
-            fields = fm_cvbs_process_i16_strided(&d, s + (word ? 2 : 0), npairs, 4, 0, 0);
+    uint32_t rate = route == ODJI_ROUTE_HOST_I8 ? 7680000u : 15360000u;
+    if (argc >= 5) {
+        char *end;
+        errno = 0;
+        unsigned long value = strtoul(argv[4], &end, 0);
+        /* At 32 MSPS a PAL line fills all 2048 entries of line_buf. */
+        if (argv[4][0] < '0' || argv[4][0] > '9' || *end || errno ||
+            !value || value > 32000000u) {
+            fprintf(stderr, "invalid rate '%s'\n", argv[4]);
+            return 2;
         }
-    } else if (route == ODJI_ROUTE_HOST_I8) {
-        fields = fm_cvbs_process_i8(&d, (const int8_t *)buf, (uint32_t)(len / 2u));
-    } else { /* ODJI_ROUTE_AP_S8 */
-        fields = fm_cvbs_process_phase_i8(&d, (const int8_t *)buf, (uint32_t)len);
+        rate = (uint32_t)value;
     }
+    int mrc = argc == 6 && !strcmp(argv[5], "mrc");
+    int word = argc == 6 && !strcmp(argv[5], "1");
+    if (argc == 6 && ((route != ODJI_ROUTE_HOST_I16 && route != ODJI_ROUTE_HOST_I16_RAW) ||
+                      (!mrc && !word && strcmp(argv[5], "0")))) {
+        fprintf(stderr, "only host16 supports word 0, 1 or mrc\n");
+        return 2;
+    }
+    struct stat st;
+    if (!*argv[3] || !lstat(argv[3], &st) || errno != ENOENT) {
+        fprintf(stderr, "output exists or is inaccessible: %s\n", argv[3]);
+        return 1;
+    }
+    if (stat(argv[2], &st) || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "input must be a regular capture file\n");
+        return 1;
+    }
+    FILE *f = fopen(argv[2], "rb");
+    if (!f) { perror(argv[2]); return 1; }
+    static fm_cvbs_demod_t d;
+    fm_cvbs_init(&d, rate, 1);
+    d.vsync_armed = 1;  /* a capture may start halfway through a field */
+    d.on_synced_field = save_field;
+    d.field_context = &d;
+    uint64_t fields = 0;
+    int failed = replay(f, route, word, mrc, &d, &fields);
+    if (fclose(f) || failed) return 1;
 
-    printf("route=%s rate=%u fields=%d hsync=%u vsync=%u color=%d out=%dx%d\n",
-           odji_route_name(route), rate, fields, d.hsync_count, d.vsync_count,
-           d.color_locked, 640, d.out_h > 0 ? d.out_h : 240);
-    if (write_ppm(argv[3], &d) != 0) {
+    if (!last.count) {
+        fprintf(stderr, "no complete synchronized field, no image written\n");
+        return 1;
+    }
+    printf("route=%s rate=%u fields=%" PRIu64 " synced=%" PRIu64
+           " hsync=%u vsync=%u color=%d out=%dx%d\n",
+           odji_route_name(route), rate, fields, last.count, d.hsync_count,
+           d.vsync_count, last.color, CVBS_OUT_W, last.height);
+    if (write_ppm(argv[3]) != 0) {
         fprintf(stderr, "cannot write %s\n", argv[3]);
-        free(buf);
         return 1;
     }
     printf("wrote %s\n", argv[3]);
-    free(buf);
-    return fields > 0 ? 0 : 1;
+    return 0;
 }

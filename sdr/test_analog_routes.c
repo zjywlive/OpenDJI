@@ -91,6 +91,12 @@ int main(void)
     CHECK(odji_ant_parse("6")    == ODJI_ANT_DIV,  "parse numeric");
     CHECK(odji_ant_parse("bogus") == ODJI_ANT_COUNT, "reject bogus");
 
+    CHECK(odji_ant_parse("2x2") == ODJI_ANT_MIMO, "2x2 is the MIMO alias, not antenna 2");
+    CHECK(odji_ant_parse("6oops") == ODJI_ANT_COUNT, "reject junk after antenna");
+    CHECK(odji_ant_parse("0x04oops") == ODJI_ANT_COUNT, "reject junk after raw mask");
+    CHECK(odji_ant_parse("0x100000004") == ODJI_ANT_COUNT, "reject overflowing mask");
+    CHECK(odji_route_parse("0x") == ODJI_ROUTE_COUNT, "reject junk after route");
+    CHECK(odji_route_parse("4294967296") == ODJI_ROUTE_COUNT, "reject overflowing route");
     /* Every canonical name round-trips, and every pair has all three roles. */
     for (int i = 0; i < (int)ODJI_ANT_COUNT; i++) {
         const char *n = odji_ant_name((odji_ant_mode_t)i);

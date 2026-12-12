@@ -183,6 +183,11 @@ typedef struct {
      * by the caller). Keep the estimated row only inside a known field.
      * A gap of unknown size or one crossing a field needs a new V-sync. */
     uint32_t gap_missing_samples;
+
+    /* Optional synchronous observer shared by all sample formats. The
+     * framebuffer is complete only until decoding resumes. Do not re-enter. */
+    void (*on_synced_field)(void *);
+    void *field_context;
 } fm_cvbs_demod_t;
 
 /* Initialize demodulator state for a given sample rate (e.g. 15360000 or 7680000). */
@@ -227,7 +232,7 @@ int fm_cvbs_push_i16(fm_cvbs_demod_t *d, const int16_t *iq, uint32_t count, uint
 int fm_cvbs_push_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count, uint32_t seq);
 int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count, uint32_t seq);
 
-/* Invoke on_field synchronously at a synced field boundary, before the
+/* Override the observer for this call, invoking on_field before the
  * next samples can overwrite its pixels. The return value still includes
  * free-running wraps for compatibility with fm_cvbs_push_phase_i8. */
 int fm_cvbs_push_phase_stream(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,

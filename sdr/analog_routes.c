@@ -17,7 +17,11 @@ static int ar_ieq(const char *a, const char *b)
 static int ar_atoi(const char *s)
 {
     int v = 0;
-    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    while (*s) {
+        int digit = *s++ - '0';
+        if (digit < 0 || digit > 9 || v > (INT32_MAX - digit) / 10) return -1;
+        v = v * 10 + digit;
+    }
     return v;
 }
 
@@ -36,10 +40,8 @@ static int ar_hex(const char *s)
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
     while (*s) {
         int h = ar_hexval(*s);
-        if (h < 0) break;
+        if (h < 0 || ++digits > 8 || v > (INT32_MAX >> 4)) return -1;
         v = (v << 4) | h;
-        digits++;
-        if (digits > 8) return -1;
         s++;
     }
     return digits ? v : -1;
@@ -106,6 +108,8 @@ odji_ant_mode_t odji_ant_parse(const char *s)
     if (!s) return ODJI_ANT_COUNT;
     while (*s == ' ' || *s == '\t') s++;
 
+    if (ar_ieq(s, "2x2")) return ODJI_ANT_MIMO;
+
     /* Raw-mask forms: 0xNN, mask:0xNN, div:0xNN, combine:0xNN, mimo:0xNN. */
     const char *rest = 0;
     odji_ant_role_t role = ODJI_ANT_ROLE_MIMO;
@@ -143,7 +147,7 @@ odji_ant_mode_t odji_ant_parse(const char *s)
     if (ar_ieq(s, "a") || ar_ieq(s, "chain0") || ar_ieq(s, "ant0")) return ODJI_ANT_ANT2;
     if (ar_ieq(s, "b") || ar_ieq(s, "chain1") || ar_ieq(s, "ant1")) return ODJI_ANT_ANT3;
     if (ar_ieq(s, "diversity") || ar_ieq(s, "sel")) return ODJI_ANT_DIV;
-    if (ar_ieq(s, "both") || ar_ieq(s, "2x2") || ar_ieq(s, "pair")) return ODJI_ANT_MIMO;
+    if (ar_ieq(s, "both") || ar_ieq(s, "pair")) return ODJI_ANT_MIMO;
     if (ar_ieq(s, "mimo23")) return ODJI_ANT_MIMO;
     if (ar_ieq(s, "div23")) return ODJI_ANT_DIV;
     if (ar_ieq(s, "combine23")) return ODJI_ANT_COMBINE;

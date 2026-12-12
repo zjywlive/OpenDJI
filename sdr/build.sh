@@ -100,19 +100,19 @@ if [ -f fm_cvbs_demod.c ] && [ -f test_fast_math.c ] && command -v gcc >/dev/nul
 fi
 
 if [ -f analog_offline.c ] && command -v gcc >/dev/null 2>&1; then
-    gcc -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o /tmp/analog_offline_build
-    gcc -O3 -Wall -Wextra -DODJI_FM_CVBS_TEST fm_cvbs_demod.c test_fm_cvbs.c -lm -o /tmp/test_fm_cvbs_dump
-    ODJI_DUMP_PHASE=/tmp/odji_phase.bin /tmp/test_fm_cvbs_dump >/dev/null
-    /tmp/analog_offline_build ap8 /tmp/odji_phase.bin /tmp/odji_phase.ppm >/dev/null
-    ODJI_DUMP_IQ16=/tmp/odji_iq16.bin /tmp/test_fm_cvbs_dump >/dev/null
-    /tmp/analog_offline_build host16 /tmp/odji_iq16.bin /tmp/odji_iq16.ppm 15360000 0 >/dev/null
-    if [ -s /tmp/odji_phase.ppm ] && [ -s /tmp/odji_iq16.ppm ]; then
-        echo "analog_offline ap8/host16 smoke: OK ($(stat -c%s /tmp/odji_phase.ppm) / $(stat -c%s /tmp/odji_iq16.ppm) B PPM)"
-    else
-        echo "analog_offline smoke: FAIL" >&2
-        exit 1
-    fi
-    rm -f /tmp/test_fm_cvbs_dump /tmp/odji_phase.bin /tmp/odji_phase.ppm /tmp/odji_iq16.bin /tmp/odji_iq16.ppm
+    # The offline decoder never replaces an existing export. Isolate runs,
+    # including concurrent builds, and generate the two fixtures together.
+    (
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/odji-offline.XXXXXX")
+        trap 'for f in "$tmp"/*; do [ ! -f "$f" ] || unlink "$f"; done; rmdir "$tmp"' EXIT
+        gcc -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o "$tmp/offline"
+        gcc -O3 -Wall -Wextra -DODJI_FM_CVBS_TEST fm_cvbs_demod.c test_fm_cvbs.c -lm -o "$tmp/dump"
+        ODJI_DUMP_PHASE="$tmp/phase.s8" ODJI_DUMP_IQ16="$tmp/input.iq" "$tmp/dump" >/dev/null
+        "$tmp/offline" ap8 "$tmp/phase.s8" "$tmp/phase.ppm" >/dev/null
+        "$tmp/offline" host16 "$tmp/input.iq" "$tmp/iq16.ppm" 15360000 0 >/dev/null
+        test -s "$tmp/phase.ppm" && test -s "$tmp/iq16.ppm" || exit 1
+        echo "analog_offline ap8/host16 smoke: OK"
+    )
 fi
 
 if [ -f die-usb/build.sh ] && command -v clang >/dev/null 2>&1; then

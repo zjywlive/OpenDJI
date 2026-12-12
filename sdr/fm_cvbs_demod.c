@@ -910,8 +910,10 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
                 d->frames_completed++;
                 /* A missing pulse can advance the flywheel. Require observed
                  * line edges on at least half the lines for live video. */
-                if (d->hsync_count - d->field_start_hsync >= (uint32_t)d->cur_line / 2u)
+                if (d->hsync_count - d->field_start_hsync >= (uint32_t)d->cur_line / 2u) {
                     d->synced_fields++;
+                    if (d->on_synced_field) d->on_synced_field(d->field_context);
+                }
                 field_done = 1;
             }
             d->field_start_hsync = d->hsync_count;
@@ -1025,30 +1027,14 @@ int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count)
     return fields;
 }
 
-static int process_phase(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,
-                         void (*on_field)(void *), void *context)
+int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
 {
-    uint32_t synced = d->synced_fields;
     int fields = 0;
     const float sign = d->invert_fm ? -1.0f : 1.0f;
     const float scale = PI_F / 127.0f;
-
-    for (uint32_t n = 0; n < count; n++) {
-        float df = sign * (float)phase[n] * scale;
-        if (process_baseband_sample(d, df)) {
-            fields++;
-            if (on_field && d->synced_fields != synced) {
-                synced = d->synced_fields;
-                on_field(context);
-            }
-        }
-    }
+    for (uint32_t n = 0; n < count; n++)
+        fields += process_baseband_sample(d, sign * (float)phase[n] * scale);
     return fields;
-}
-
-int fm_cvbs_process_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count)
-{
-    return process_phase(d, phase, count, 0, 0);
 }
 
 /* Shared continuity gate for the push_* wrappers. */
@@ -1081,8 +1067,14 @@ int fm_cvbs_push_phase_i8(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t coun
 int fm_cvbs_push_phase_stream(fm_cvbs_demod_t *d, const int8_t *phase, uint32_t count,
                               uint32_t seq, void (*on_field)(void *), void *context)
 {
-    fm_cvbs_push_gap(d, seq);
-    return process_phase(d, phase, count, on_field, context);
+    void (*saved)(void *) = d->on_synced_field;
+    void *saved_context = d->field_context;
+    d->on_synced_field = on_field;
+    d->field_context = context;
+    int fields = fm_cvbs_push_phase_i8(d, phase, count, seq);
+    d->on_synced_field = saved;
+    d->field_context = saved_context;
+    return fields;
 }
 
 void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px)
