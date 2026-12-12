@@ -55,6 +55,28 @@ python3 -B tools/backup-audit/backup_audit.py diff \
 
 两轮 Windows 备份收录范围不同。单侧出现的路径或目录只能说明备份范围有差异，无法据此判断远端是否删除了文件、分支或项目。
 
+## 按登记来源核对历史包
+
+在 `work/` 目录运行。每次检查一个 ZIP，先按 `verify` 的标准校验全包，再从同一份只读文件读取捕获摘要。
+
+```sh
+scope=tools/backup-audit/scope-2026-12-12.json
+python3 -B tools/backup-audit/backup_audit.py coverage \
+  ../outputs/OpenDJI_Disaster_Backup_2026-12-10.zip --scope "$scope" \
+  --bytes 188227326 --sha256 8416dfe238dba453b00dabfca19270ee113a6b6f1336e032b35b8701886af730
+python3 -B tools/backup-audit/backup_audit.py coverage \
+  ../outputs/OpenDJI_Updated_Lines_Backup_2026-12-11.zip --scope "$scope" \
+  --bytes 571577443 --sha256 c215561218b03360bcc7c457c97489c5a9005f514a87a38a2f922898a197d844
+```
+
+JSON 包含 ZIP 和登记表各自的 SHA-256、统计 `counts` 及逐来源记录 `sources`。同名仓库按托管站点和完整的所有者/仓库名区分。GitHub 使用 `bundles/<所有者>_<仓库>.bundle` 和 `git-capture-summary.json`，Codeberg 使用 `codeberg/bundles/<所有者>_<仓库>.bundle` 和 `codeberg/codeberg-summary.json`。仅适用于这两轮历史包的命名和摘要格式。
+
+- `present` 表示清单有对应的非空文件，且捕获摘要中的来源地址、路径、大小和 SHA-256 均吻合。GitHub 还核对 ID、仓库名和记录唯一性。
+- `absent` 表示清单中没有该精确路径。不能据此判断其他位置、其他备份或远端仓库的状态。
+- `unknown` 表示路径存在，但文件为空、归属证据缺失或互相矛盾。仅 `present` 会列出已归属的 bundle 摘要。
+
+首轮和更新轮分别匹配 9/15 和 4/15。两轮共同缺少六个新增来源的对应路径。退出码 0 表示核对完成，允许存在未收录或无法判定的来源。校验或登记表解析失败时返回 1，不输出 JSON。本命令不验证 Git 对象、引用完整性或实际可恢复性，也不判断文件是否发生变化。
+
 ## 测试
 
 合成样本测试使用临时目录，无需真实灾备包。

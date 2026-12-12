@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -220,18 +221,107 @@ def pack(source, target):
     print(f"PASS bytes={size} sha256={sha} files={len(entries)}")
 
 
-def verify(path, size, checksum, target=None):
+@contextmanager
+def verified_archive(path, size, checksum):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"{path} 必须是普通文件")
     with path.open("rb") as stream:
         if digest(stream) != (size, checksum.lower()):
             raise ValueError(f"{path} ZIP 大小或 SHA-256 不符")
         with zipfile.ZipFile(stream) as archive:
-            files, expected, total = check(archive)
-            if target is not None:
-                restore(archive, files, expected, target)
+            yield archive, *check(archive)
+
+
+def verify(path, size, checksum, target=None):
+    with verified_archive(path, size, checksum) as (archive, files, expected, total):
+        if target is not None:
+            restore(archive, files, expected, target)
     del expected[INVENTORY], expected[SUMS]
     return expected, total
+
+
+def scope_sources(scope):
+    if (not isinstance(scope, dict) or type(scope.get("schema")) is not int
+            or scope["schema"] != 1 or scope.get("status") != "scope_only"):
+        raise ValueError("范围登记表版本或状态错误")
+    sources = {}
+    for key, host, prefix in (("repositories", "github.com", ""),
+                              ("alternate_sources", "codeberg.org", "codeberg/")):
+        rows = scope.get(key)
+        if not isinstance(rows, list):
+            raise ValueError("范围登记表缺少来源列表")
+        for row in rows:
+            repo = row.get("repo") if isinstance(row, dict) else None
+            if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo):
+                raise ValueError("范围登记表来源名称无效")
+            slug = repo.replace("/", "_")
+            path = f"{prefix}bundles/{slug}.bundle"
+            if (row.get("url") != f"https://{host}/{repo}.git"
+                    or row.get("id") != ("codeberg_" if prefix else "") + slug
+                    or path.casefold() in sources):
+                raise ValueError("范围登记表来源冲突或重复")
+            sources[path.casefold()] = (row, path, host)
+    if not sources:
+        raise ValueError("范围登记表为空")
+    return sources.values()
+
+
+def coverage(args):
+    info = args.scope.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("范围登记表必须是普通文件")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(args.scope, flags), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("范围登记表打开时已变化")
+        raw = stream.read(MAX_METADATA + 1)
+    if len(raw) > MAX_METADATA:
+        raise ValueError("范围登记表过大")
+    sources = scope_sources(json.loads(raw))
+    counts = dict(present=0, absent=0, unknown=0)
+    results = []
+    with verified_archive(args.archive, args.bytes, args.sha256) as (archive, files, expected, _):
+        def summary(name):
+            if name not in files:
+                return {}
+            if files[name].file_size > MAX_METADATA:
+                raise ValueError("捕获摘要过大")
+            data = json.loads(archive.read(files[name]))
+            if not isinstance(data, dict):
+                raise ValueError("捕获摘要格式无效")
+            return data
+
+        root = files[INVENTORY].filename.split("/", 1)[0]
+        github = summary("git-capture-summary.json").get("repositories", [])
+        if not isinstance(github, list) or not all(isinstance(row, dict) for row in github):
+            raise ValueError("GitHub 捕获记录无效")
+        codeberg = summary("codeberg/codeberg-summary.json")
+        for source, path, host in sources:
+            state = "absent"
+            if path in expected:
+                size = files[path].file_size
+                if host == "github.com":
+                    location = f"outputs/{root}/{path}"
+                    matches = [row for row in github if row.get("url") == source["url"]
+                               or row.get("repo") == source["repo"]
+                               or row.get("id") == source["id"] or row.get("bundle") == location]
+                    record = matches[0] if len(matches) == 1 else {}
+                    valid = (all(record.get(k) == source[k] for k in ("id", "repo", "url"))
+                             and record.get("bundle") == location
+                             and type(record.get("bundle_bytes")) is int and record["bundle_bytes"] == size
+                             and record.get("bundle_sha256") == expected[path])
+                else:
+                    bundle = codeberg.get("bundle")
+                    valid = (codeberg.get("source") == source["url"] and isinstance(bundle, dict)
+                             and bundle.get("path") == path.removeprefix("codeberg/").replace("/", "\\")
+                             and type(bundle.get("size")) is int and bundle["size"] == size
+                             and bundle.get("sha256") == expected[path])
+                state = "present" if size and valid else "unknown"
+            counts[state] += 1
+            results.append(dict(host=host, repo=source["repo"], path=path, status=state,
+                                sha256=expected.get(path) if state == "present" else None))
+    return dict(schema=1, archive_sha256=args.sha256.lower(), scope_sha256=hashlib.sha256(raw).hexdigest(),
+                counts=counts, sources=results)
 
 
 def diff(args):
@@ -282,11 +372,13 @@ def main(argv=None):
         command.add_argument(side, type=Path)
         command.add_argument(f"--{side}-bytes", type=int, required=True)
         command.add_argument(f"--{side}-sha256", required=True)
-    for name in ("verify", "restore"):
+    for name in ("verify", "restore", "coverage"):
         command = commands.add_parser(name)
         command.add_argument("archive", type=Path)
         if name == "restore":
             command.add_argument("target", type=Path)
+        if name == "coverage":
+            command.add_argument("--scope", type=Path, required=True, help="项目范围登记表 JSON")
         command.add_argument("--bytes", type=int, required=True)
         command.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
@@ -295,6 +387,8 @@ def main(argv=None):
             pack(args.source, args.archive)
         elif args.command == "diff":
             print(json.dumps(diff(args), ensure_ascii=False, indent=2))
+        elif args.command == "coverage":
+            print(json.dumps(coverage(args), ensure_ascii=False, indent=2))
         else:
             expected, total = verify(args.archive, args.bytes, args.sha256, getattr(args, "target", None))
             print(f"PASS 清单文件 {len(expected)} 个，合计 {total} 字节")
