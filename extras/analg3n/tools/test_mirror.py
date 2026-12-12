@@ -2,6 +2,7 @@
 import argparse
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -74,6 +75,21 @@ class MirrorTest(unittest.TestCase):
         self.assertIsNone(proc.stdin)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    def test_recording_ignores_inherited_ffreport(self):
+        existing = self.root / "existing.mp4"
+        existing.write_bytes(b"keep")
+        out = io.BytesIO()
+        Image.new("RGB", (640, 360)).save(out, format="JPEG")
+        rec = mirror.Mp4Recorder("ffmpeg", self.mp4, 30)
+        with mock.patch.dict(os.environ, FFREPORT=f"file={existing}"):
+            rec.start(out.getvalue())
+            time.sleep(0.15)
+            ok, _, msg = rec.stop()
+            self.assertEqual(os.environ["FFREPORT"], f"file={existing}")
+        self.assertTrue(ok, msg)
+        self.assertEqual(existing.read_bytes(), b"keep")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
     def test_missing_audio_track_preserves_video(self):
         rec = mirror.Mp4Recorder("ffmpeg", self.mp4, 30)
         out = io.BytesIO()
@@ -85,7 +101,7 @@ class MirrorTest(unittest.TestCase):
             rec._aproc = subprocess.Popen([
                 "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc",
                 "-t", "0", str(rec._tmp_audio)
-            ], stdin=subprocess.DEVNULL)
+            ], stdin=subprocess.DEVNULL, env=mirror._ffmpeg_env())
             self.assertEqual(rec._aproc.wait(timeout=5), 0)
             time.sleep(0.15)
         finally:
@@ -168,7 +184,7 @@ class MirrorTest(unittest.TestCase):
         pixels = subprocess.check_output([
             "ffmpeg", "-v", "error", "-xerror", "-i", str(self.mp4),
             "-vf", "scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
-        ], timeout=10)
+        ], timeout=10, env=mirror._ffmpeg_env())
         self.assertGreater(pixels[0], 200)
         self.assertLess(min(pixels[::3]), 80)
         self.assertGreater(pixels[-3], 200)

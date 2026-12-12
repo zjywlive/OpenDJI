@@ -21,9 +21,17 @@ W, H = 270, 480
 BLOCK_FRAMES = 8
 
 
+def _ffmpeg_env():
+    # Even read-only probes can overwrite the file named by FFREPORT.
+    env = os.environ.copy()
+    env.pop('FFREPORT', None)
+    return env
+
+
 def timestamps(path):
+    env = _ffmpeg_env()
     pts = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time',
-                          '-of', 'csv=p=0', path], capture_output=True, text=True, check=True).stdout
+                          '-of', 'csv=p=0', path], env=env, capture_output=True, text=True, check=True).stdout
     try:
         t = np.array([float(l.strip(',')) for l in pts.split() if l.strip(',')])
     except ValueError as exc:
@@ -31,7 +39,8 @@ def timestamps(path):
     # slow-motion clips play back slower than they were shot (Samsung: com.android.capture.fps=240 in a 30 fps
     # stream): scale the timestamps back to real time
     tags = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format_tags=com.android.capture.fps:stream=r_frame_rate',
-                           '-select_streams', 'v:0', '-of', 'default=nw=1:nk=1', path], capture_output=True, text=True, check=True).stdout.split()
+                           '-select_streams', 'v:0', '-of', 'default=nw=1:nk=1', path],
+                          env=env, capture_output=True, text=True, check=True).stdout.split()
     try:
         play = float(Fraction(next((x for x in tags if '/' in x), '0')))
     except ZeroDivisionError:  # unknown frame rate reported as 0/0
@@ -82,7 +91,7 @@ def decode(path, mode, lens_box, pc_box):
         raise ValueError("need at least two frames with finite, increasing timestamps")
     cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-i', path, '-map', '0:v:0',
            '-vf', f'scale={W}:{H}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-fps_mode', 'passthrough', '-']
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+    with subprocess.Popen(cmd, env=_ffmpeg_env(), stdout=subprocess.PIPE) as proc:
         try:
             pc, lens = read_signals(proc.stdout, len(t), mode, lens_box, pc_box)
             if proc.wait():

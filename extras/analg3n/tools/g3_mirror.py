@@ -310,6 +310,13 @@ def composite_hud_jpeg(raw_jpeg: bytes, st: dict, target_fps: int,
 
 # ---- Steady-Clock H.264 MP4 Recorder (+ optional Mac mic audio) ------------
 
+def _ffmpeg_env() -> dict[str, str]:
+    # FFREPORT can overwrite an unrelated file even with -n or a null output.
+    env = os.environ.copy()
+    env.pop("FFREPORT", None)
+    return env
+
+
 class Mp4Recorder:
     """Writes constant-framerate H.264 MP4 via ffmpeg at exact real-time cadence."""
 
@@ -357,7 +364,7 @@ class Mp4Recorder:
         ]
         try:
             self._vproc = subprocess.Popen(
-                vcmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                vcmd, env=_ffmpeg_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
         except OSError:
             self._tmp_dir.rmdir()
@@ -377,7 +384,7 @@ class Mp4Recorder:
             ]
             try:
                 self._aproc = subprocess.Popen(
-                    acmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    acmd, env=_ffmpeg_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 )
             except Exception:
                 self._aproc = None
@@ -494,7 +501,7 @@ class Mp4Recorder:
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-c", "copy", "-shortest", "-movflags", "+faststart",
                     str(video),
-                ], capture_output=True, timeout=30, check=True)
+                ], env=_ffmpeg_env(), capture_output=True, timeout=30, check=True)
             if not video.stat().st_size:
                 raise OSError("empty video")
             os.link(video, self.out_path)
@@ -545,7 +552,7 @@ class FfplayViewer:
             "-x", str(self.win_w), "-y", str(self.win_h),
         ]
         self._proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cmd, env=_ffmpeg_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self._proc_res = res
 
@@ -1155,7 +1162,7 @@ class MirrorController:
                 self.httpd.server_close()
             except Exception:
                 pass
-        if self.adb_bin and self.client and self.client.forwarded:
+        if self.adb_bin and isinstance(self.client, MirrorClient) and self.client.forwarded:
             remove_adb_forward(self.adb_bin, self.client.serial, self.args.port)
 
 
@@ -1379,9 +1386,10 @@ def run_selftest(ffmpeg_bin: str | None) -> int:
             assert rec_ok, f"MP4 record failed: {err}"
             sz = out_p.stat().st_size
             assert sz > 4000, f"MP4 too small ({sz} B)"
+            assert ffmpeg_bin, "MP4 validation requires FFmpeg"
             dec = subprocess.run(
                 [ffmpeg_bin, "-v", "error", "-i", str(out_p), "-f", "null", "-"],
-                capture_output=True, text=True, timeout=10,
+                env=_ffmpeg_env(), capture_output=True, text=True, timeout=10,
             )
             assert dec.returncode == 0 and not dec.stderr.strip(), f"MP4 decode failed: {dec.stderr}"
             print(f"[ OK ] Streamed {received} frames, verified Web API, HUD PNG ({png.stat().st_size} B) "

@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 build = Path(sys.argv[1]).resolve()
+os.environ.pop('FFREPORT', None)  # Keep decoder logs out of user-selected files.
 
 
 def run(*args, **kwargs):
@@ -102,11 +103,11 @@ with tempfile.TemporaryDirectory() as folder:
         samples[start:start+count] = (b'\x80\x7f' * count)[:count]
     header = struct.pack('<IIQQI12x24x', 0x31444242, 0, len(samples), 123456789, 1)
     bbd.write_bytes(header + samples)
-    for mode in ('serial', 'threaded'):
-        dest = root / mode
+    for playback in ('serial', 'threaded'):
+        dest = root / playback
         dest.mkdir()
         stats = run(replay, bbd, dest, '-s', '1', '-n', '2', '-D',
-                    *(['-t'] if mode == 'threaded' else []), capture_output=True).stdout
+                    *(['-t'] if playback == 'threaded' else []), capture_output=True).stdout
         assert b'marker gaps: 3\n' in stats, stats
         assert b'deadline closes: 2' in stats and b'== 13 fields' in stats, stats
         assert sorted(p.name for p in dest.iterdir()) == [

@@ -1,5 +1,6 @@
 """Offline AVI publication, error handling and graceful interruption."""
 from pathlib import Path
+import os
 import resource
 import shutil
 import signal
@@ -10,6 +11,7 @@ import tempfile
 import time
 
 video = Path(sys.argv[1]).resolve() / 'video'
+os.environ.pop('FFREPORT', None)  # Keep decoder logs out of user-selected files.
 
 
 def check_index(path, expected=None):
@@ -82,7 +84,7 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     canvas = root / 'live.shm'
     output = root / 'retry.avi'
-    command = [video, output, '--canvas', canvas, '--frames', '1']
+    command = [str(video), str(output), '--canvas', str(canvas), '--frames', '1']
     pixels = b'\x00\x00\xff\xff' * (640 * 360)
     header = struct.pack('<4sIII20xI24x', b'OSDR', 640, 360, 2, 1)
     busy = struct.pack('<4sIII20xI24x', b'OSDR', 640, 360, 3, 1)
@@ -103,7 +105,7 @@ with tempfile.TemporaryDirectory() as folder:
     # Fail both the initial header and the last byte of the final index.
     for file_limit in (100, len(data) - 1):
         reject(command, preexec_fn=limit_file)
-    live = [video, output, '--canvas', canvas, '--fps', '10']
+    live = [str(video), str(output), '--canvas', str(canvas), '--fps', '10']
     interrupt(live, conflict=True)
     output.unlink()
     interrupt(live)
@@ -151,6 +153,7 @@ with tempfile.TemporaryDirectory() as folder:
         try:
             wait_for(proc, first.exists)
             canvas.write_bytes(header + bytes(range(256)) * (len(pixels) // 256))
+            assert proc.stderr is not None
             assert proc.wait(timeout=5) == 1 and b'AVI' in proc.stderr.read()
         finally:
             if proc.poll() is None:

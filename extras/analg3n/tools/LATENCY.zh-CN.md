@@ -2,6 +2,8 @@
 
 在 `extras/analg3n` 下运行。需要 Python 3、NumPy、FFmpeg 和 ffprobe。只分析已有录像。使用尚未占用的文件名，`result.html` 和 `result.json` 任一已存在都会报错并保留原件。
 
+分析时，ffprobe 和 FFmpeg 子进程会忽略环境变量 `FFREPORT`，避免诊断日志覆盖已有文件。调用者的环境变量保持不变。
+
 ```sh
 python3 tools/video_latency.py result.html full:camera.mp4
 python3 -B tools/test_latency.py

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -134,11 +135,21 @@ class LatencyTest(unittest.TestCase):
         path = self.report.with_suffix('.mkv')
         frames = np.random.default_rng(17).integers(256, size=(11, 8, 16, 3), dtype=np.uint8)
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '16x8',
-                        '-r', '25', '-i', '-', '-c:v', 'ffv1', str(path)], input=frames.tobytes(), check=True)
+                        '-r', '25', '-i', '-', '-c:v', 'ffv1', str(path)],
+                       env=latency._ffmpeg_env(), input=frames.tobytes(), check=True)
         roi = frames[:, 2:].astype(np.float32).mean(3).reshape(len(frames), -1)
-        with patch.object(latency, 'W', 16), patch.object(latency, 'H', 8):
+        logs = [path.with_name(name + '.log') for name in ('ffprobe', 'ffmpeg')]
+        for log in logs:
+            log.write_bytes(b'keep')
+        report = f"file={path.with_name('%p.log')}"
+        with patch.object(latency, 'W', 16), patch.object(latency, 'H', 8), \
+                patch.dict(os.environ, FFREPORT=report):
             for mode in ('full', 'bars'):
                 pc, lens, t = latency.decode(path, mode, (0, 16, 2, 8), (0, 16, 0, 2))
+                self.assertEqual(os.environ['FFREPORT'], report)
+                for log in logs:
+                    with self.subTest(mode=mode, log=log.name):
+                        self.assertEqual(log.read_bytes(), b'keep')
                 np.testing.assert_array_equal(t, np.arange(11) / 25)
                 top = frames[:, :2].astype(np.float32)
                 expected = (top[..., 1] - (top[..., 0] + top[..., 2]) / 2).mean((1, 2))
