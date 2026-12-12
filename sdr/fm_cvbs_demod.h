@@ -163,6 +163,7 @@ typedef struct {
     uint64_t sample_pos;
     uint64_t last_vsync_pos;
     uint32_t vsync_gap_samples;
+    int      relock_row_offset; /* first complete field only, independent of line counts */
     /* Measured H-sync interval, averaged over many lines.  Independent of the
      * configured geometry: PAL is 983.04 samples/line at 15.36 MSPS, NTSC
      * 976.21 — a 0.7 % difference that needs ~1000 averaged lines to resolve.

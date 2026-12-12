@@ -377,7 +377,7 @@ static __attribute__((noinline)) void decode_scanline(fm_cvbs_demod_t *d)
      * resynchronises it below. */
     if (is_pal) d->pal_odd ^= 1;
 
-    int y = d->cur_line - first_active;
+    int y = d->cur_line - first_active + d->relock_row_offset;
     uint32_t *dst;
     if (d->line_unplaced) {
         /* No known row yet: stage the line; place_staged() addresses it at the next V-sync. */
@@ -858,6 +858,7 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
         }
         /* Broad V-sync pulse detection (>= 13.5 us continuous sync) */
         if (d->sync_run >= vsync_s && d->vsync_cooldown == 0) {
+            const int acquiring = d->vsync_armed;
             d->vsync_count++;
             if (d->last_vsync_pos != 0u && d->sample_pos > d->last_vsync_pos) {
                 uint64_t gap = d->sample_pos - d->last_vsync_pos;
@@ -925,6 +926,11 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
             {
                 float vph = d->line_pos / d->nom_line_samples;
                 d->resync = (vph > 0.35f && vph < 0.75f) ? 1 : 0;
+                /* A half-line rephase counts one extra VBI edge. PAL's
+                 * nominal first_active already includes it, NTSC's does
+                 * not. Correct only the first field's display coordinates. */
+                d->relock_row_offset = acquiring
+                    ? (d->detected_std == CVBS_STD_PAL) - d->resync : 0;
             }
         }
     } else {
@@ -955,6 +961,7 @@ static inline __attribute__((always_inline)) int process_baseband_sample(fm_cvbs
          * so the V-sync still sees the real count and auto-detect can tell them apart;
          * the old 263 reset fired before a PAL field could ever reach 285. */
         if (d->cur_line >= 350) {
+            d->relock_row_offset = 0;
             if (d->line_unplaced) place_staged(d);
             interpolate_missing(d);
             for (int i = 0; i < CVBS_OUT_H_MAX; i++) d->row_written[i] = 0;
