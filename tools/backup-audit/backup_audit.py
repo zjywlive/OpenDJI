@@ -1,13 +1,15 @@
-"""离线检查 OpenDJI schema 1 灾备包，可选恢复到新目录。"""
+"""离线创建、检查和恢复 OpenDJI schema 1 数据包。"""
 
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import stat
 import sys
+import tempfile
 import unicodedata
 import zipfile
 
@@ -15,12 +17,26 @@ INVENTORY = "inventory.json"
 SUMS = "SHA256SUMS.txt"
 MAX_METADATA = 16 * 1024 * 1024
 DOS_DIRECTORY_OR_REPARSE = 0x10 | 0x400
+REPORT_TYPES = {".md", ".txt", ".json", ".csv", ".html", ".png", ".pdf"}
+SENSITIVE_NAME = re.compile(
+    r"credential|password|passwd|secret|token|cookie|private|privacy|personal|"
+    r"api[-_ ]?key|id_(rsa|ed25519|ecdsa|dsa)|keychain|auth[._-]|"
+    r"凭据|密码|密钥|令牌|隐私|个人信息|contacts|passport|address[-_ ]?book", re.I)
+SENSITIVE_DATA = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:password|passwd|api[-_]?key|"
+    rb"access[-_]?token|secret|authorization|cookie|token)[\"']?\s*[:=]", re.I)
 
 
-def digest(stream):
+def digest(stream, output=None):
     result = hashlib.sha256()
     size = 0
+    tail = b""
     for block in iter(lambda: stream.read(1024 * 1024), b""):
+        if output is not None:
+            if SENSITIVE_DATA.search(tail + block):
+                raise ValueError("文件包含疑似凭据信息")
+            tail = block[-128:]
+            output.write(block)
         size += len(block)
         result.update(block)
     return size, result.hexdigest()
@@ -116,9 +132,99 @@ def restore(archive, files, expected, target):
         raise
 
 
+def validate_name(name):
+    if name.startswith(".") or SENSITIVE_NAME.search(name):
+        raise ValueError(f"拒绝隐藏项或敏感名称 {name!r}")
+
+
+def write_reports(archive, directory, prefix=""):
+    for name in sorted(os.listdir(directory)):
+        validate_name(name)
+        path = prefix + name
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                yield from write_reports(archive, child, path + "/")
+            finally:
+                os.close(child)
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or Path(name).suffix.lower() not in REPORT_TYPES
+                or path.casefold() in (INVENTORY.casefold(), SUMS.casefold())):
+            raise ValueError(f"不支持的报告文件 {path!r}")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as source:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError(f"文件发生变化 {path!r}")
+            member = zipfile.ZipInfo("backup/" + path)
+            member.file_size = info.st_size
+            with archive.open(member, "w") as output:
+                size, sha = digest(source, output)
+            if size != info.st_size or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
+                raise ValueError(f"文件发生变化 {path!r}")
+        yield dict(path=path, bytes=size, sha256=sha)
+
+
+def open_source(path):
+    # 逐层打开并固定目录，避免检查后路径被替换成链接。
+    directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def pack(source, target):
+    if ".." in source.parts or ".." in target.parts or any(p.is_symlink() for p in target.parents):
+        raise ValueError("路径不能包含 .. 或符号链接")
+    source = source.absolute()
+    if not source.name:
+        raise ValueError("拒绝文件系统根目录")
+    for part in source.parents:
+        if part != Path("/private"):
+            validate_name(part.name)
+    validate_name(source.name)
+    if any(source.samefile(p) for p in target.absolute().parents):
+        raise ValueError("输出必须位于源目录外")
+    if target.exists() or target.is_symlink():
+        raise ValueError("输出已存在")
+    with tempfile.NamedTemporaryFile(dir=target.parent) as temp:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED) as archive:
+            directory = open_source(source)
+            try:
+                entries = list(write_reports(archive, directory))
+            finally:
+                os.close(directory)
+            if not entries:
+                raise ValueError("源目录没有报告文件")
+            manifest = dict(schema=1, file_count=len(entries), files=entries,
+                            total_bytes=sum(item["bytes"] for item in entries))
+            raw = json.dumps(manifest, ensure_ascii=False).encode()
+            sums = "".join(f"{item['sha256']}  {item['path']}\n" for item in entries)
+            sums += f"{hashlib.sha256(raw).hexdigest()}  {INVENTORY}\n"
+            archive.writestr("backup/" + INVENTORY, raw)
+            archive.writestr("backup/" + SUMS, sums)
+        temp.flush()
+        with zipfile.ZipFile(temp) as archive:
+            check(archive)
+        temp.seek(0)
+        size, sha = digest(temp)
+        os.link(temp.name, target)
+    print(f"PASS bytes={size} sha256={sha} files={len(entries)}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    command = commands.add_parser("pack")
+    command.add_argument("source", type=Path)
+    command.add_argument("archive", type=Path)
     for name in ("verify", "restore"):
         command = commands.add_parser(name)
         command.add_argument("archive", type=Path)
@@ -128,6 +234,9 @@ def main(argv=None):
         command.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
     try:
+        if hasattr(args, "source"):
+            pack(args.source, args.archive)
+            return 0
         if not stat.S_ISREG(args.archive.lstat().st_mode):
             raise ValueError("备份必须是普通文件")
         with args.archive.open("rb") as stream:

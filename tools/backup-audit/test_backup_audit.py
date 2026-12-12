@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -114,6 +115,110 @@ class BackupAuditTests(unittest.TestCase):
         with patch.object(backup_audit.shutil, "copyfileobj", return_value=None):
             self.assertEqual(self.audit(), 1)
         self.assertFalse(self.target.exists())
+
+
+class PackTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name).resolve()
+        self.source = self.base / "reports"
+        self.source.mkdir()
+        self.report = self.source / "report.md"
+        self.report.write_bytes(b"hello")
+        self.archive = self.base / "snapshot.zip"
+
+    def run_cli(self, *args, status=0):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            result = backup_audit.main(list(map(str, args)))
+        self.assertEqual(result, status, output.getvalue())
+        return output.getvalue().strip()
+
+    def test_round_trip(self):
+        folder = self.source / "数据"
+        folder.mkdir()
+        for ext in ("json", "html", "csv", "png", "txt"):
+            (folder / ("a." + ext)).write_bytes(ext.encode())
+        result = self.run_cli("pack", self.source, self.archive)
+        data = self.archive.read_bytes()
+        self.assertEqual(result, f"PASS bytes={len(data)} sha256={sha(data)} files=6")
+        options = ["--bytes", len(data), "--sha256", sha(data)]
+        self.run_cli("verify", self.archive, *options)
+        restored = self.base / "restored"
+        self.run_cli("restore", self.archive, restored, *options)
+        for path in self.source.rglob("*"):
+            if path.is_file():
+                self.assertEqual((restored / path.relative_to(self.source)).read_bytes(),
+                                 path.read_bytes())
+
+    def test_rejects_unsafe_sources(self):
+        for name in (".env", ".git", "credentials.json", "private.txt", "cookies.csv",
+                     "token.txt", "id_rsa.txt", "inventory.json", "SHA256SUMS.txt", "app.exe"):
+            with self.subTest(name=name):
+                path = self.source / name
+                if name == ".git":
+                    path.mkdir()
+                else:
+                    path.write_bytes(b"test")
+                self.run_cli("pack", self.source, self.archive, status=1)
+                self.assertFalse(self.archive.exists())
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+        self.report.unlink()
+        self.run_cli("pack", self.source, self.archive, status=1)
+        self.assertFalse(self.archive.exists())
+
+    def test_sensitive_data_across_blocks(self):
+        self.report.write_bytes(b"a" * (1024 * 1024 - 3) + b'"password": "sample"')
+        self.run_cli("pack", self.source, self.archive, status=1)
+        self.assertFalse(self.archive.exists())
+
+    def test_links_and_special_files(self):
+        link = self.base / "alias"
+        link.symlink_to(self.source, target_is_directory=True)
+        self.run_cli("pack", link, self.archive, status=1)
+        (self.source / "sub").mkdir()
+        (self.source / "sub/a.md").write_bytes(b"test")
+        self.run_cli("pack", link / "sub", self.archive, status=1)
+        outside = self.base / "outside.txt"
+        outside.write_bytes(b"test")
+        item = self.source / "file.txt"
+        for make_item in (lambda: item.symlink_to(outside), lambda: item.symlink_to(self.base),
+                          lambda: os.link(outside, item), lambda: os.mkfifo(item)):
+            make_item()
+            self.run_cli("pack", self.source, self.archive, status=1)
+            self.assertFalse(self.archive.exists())
+            item.unlink()
+
+    def test_output_constraints(self):
+        link = self.base / "alias"
+        link.symlink_to(self.base, target_is_directory=True)
+        for target in (self.source / "new.zip", link / "new.zip"):
+            self.run_cli("pack", self.source, target, status=1)
+            self.assertFalse(target.exists())
+        self.archive.write_bytes(b"keep")
+        self.run_cli("pack", self.source, self.archive, status=1)
+        self.assertEqual(self.archive.read_bytes(), b"keep")
+
+    def test_output_created_during_pack(self):
+        check = backup_audit.check
+
+        def create_other_archive(archive):
+            self.archive.write_bytes(b"other")
+            return check(archive)
+
+        with patch.object(backup_audit, "check", side_effect=create_other_archive):
+            self.run_cli("pack", self.source, self.archive, status=1)
+        self.assertEqual(self.archive.read_bytes(), b"other")
+
+    def test_readback_required_before_publication(self):
+        with patch.object(backup_audit, "check", side_effect=ValueError("bad ZIP")) as check:
+            self.run_cli("pack", self.source, self.archive, status=1)
+            check.assert_called_once()
+        self.assertEqual(list(self.base.iterdir()), [self.source])
 
 
 if __name__ == "__main__":
