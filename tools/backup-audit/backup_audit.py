@@ -1,6 +1,7 @@
 """离线创建、检查、比较和恢复 OpenDJI schema 1 数据包。"""
 
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -237,24 +238,37 @@ def diff(args):
     old, _ = verify(args.old, args.old_bytes, args.old_sha256)
     new, _ = verify(args.new, args.new_bytes, args.new_sha256)
     counts = dict(added=0, removed=0, modified=0, unchanged=0)
+    by_directory = defaultdict(lambda: dict.fromkeys(counts, 0))
     changes = []
     for path in sorted(old.keys() | new.keys()):
         before, after = old.get(path), new.get(path)
         if before == after:
-            counts["unchanged"] += 1
-            continue
-        if before is None:
+            kind = "unchanged"
+        elif before is None:
             kind = "added"
         elif after is None:
             kind = "removed"
         else:
             kind = "modified"
         counts[kind] += 1
-        changes.append(dict(path=path, change=kind, old_sha256=before, new_sha256=after))
+        directory = path.split("/", 1)[0] if "/" in path else "."
+        by_directory[directory][kind] += 1
+        if kind != "unchanged":
+            changes.append(dict(path=path, change=kind, old_sha256=before, new_sha256=after))
+    groups = []
+    for directory, subtotal in sorted(by_directory.items()):
+        total = sum(subtotal.values())
+        if subtotal["added"] == total:
+            presence = "new_only"
+        elif subtotal["removed"] == total:
+            presence = "old_only"
+        else:
+            presence = "both"
+        groups.append(dict(directory=directory, presence=presence, counts=subtotal))
     return dict(schema=1, status="PASS",
                 old=dict(name=args.old.name, bytes=args.old_bytes, sha256=args.old_sha256.lower()),
                 new=dict(name=args.new.name, bytes=args.new_bytes, sha256=args.new_sha256.lower()),
-                counts=counts, changes=changes)
+                counts=counts, changes=changes, groups=groups)
 
 
 def main(argv=None):

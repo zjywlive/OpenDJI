@@ -48,10 +48,12 @@ python3 -B tools/backup-audit/backup_audit.py diff \
 两份 ZIP 均通过完整校验后，`diff` 才在标准输出打印一份 JSON，退出码为 0。校验失败时退出码为 1，错误写入标准错误，标准输出为空。比较过程不解压到磁盘。报告可通过 shell 重定向保存到新的 JSON 文件。
 
 - `schema` 为 1，`status` 为 `PASS`。`old` 和 `new` 分别记录文件名、字节数和 SHA-256。
-- `counts` 给出新增（`added`）、移除（`removed`）、修改（`modified`）、不变（`unchanged`）的文件数。按清单相对路径精确匹配，同路径按内容 SHA-256 比较。忽略外层目录名和两份根清单，改名计为移除及新增。
+- `counts` 给出仅新包收录（`added`）、仅旧包收录（`removed`）、修改（`modified`）、不变（`unchanged`）的文件数。按清单相对路径精确匹配，同路径按内容 SHA-256 比较。忽略外层目录名和两份根清单，改名分别计入 `removed` 和 `added`。
 - `changes` 按路径排序，仅列出有变化的文件。每项含 `path`、`change`、`old_sha256` 和 `new_sha256`，缺失一侧为 `null`。
+- `groups` 按首层目录名 `directory` 排序。例如 `a/sub/x.md` 归入 `a`，根文件 `x.md` 归入 `.`。每组的 `presence` 标明收录范围。筛选 `old_only` 或 `new_only` 可找出整组只在旧包或新包出现的情况。`both` 表示两包都有该组，即使组内没有相同路径。全部文件未变的组也会列出。
+- 每组 `counts` 的四项分别求和，应与顶层 `counts` 一一相等。核对清单文件数时，旧包用 `removed + modified + unchanged`，新包用 `added + modified + unchanged`。
 
-两轮 Windows 备份收录范围不同，移除只表示新包缺少该路径。该结果无法说明远端是否删除了文件或分支。
+两轮 Windows 备份收录范围不同。单侧出现的路径或目录只能说明备份范围有差异，无法据此判断远端是否删除了文件、分支或项目。
 
 ## 测试
 

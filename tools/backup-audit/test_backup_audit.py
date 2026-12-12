@@ -87,6 +87,8 @@ class BackupAuditTests(unittest.TestCase):
                 "--old-sha256", sha(old), "--new-bytes", str(len(new)), "--new-sha256", sha(new)]), 0)
         result = json.loads(out.getvalue())
         self.assertEqual(result["counts"], dict(added=0, removed=0, modified=0, unchanged=1))
+        self.assertEqual(result["groups"], [
+            dict(directory="数据", presence="both", counts=result["counts"])])
         self.assertEqual(result["changes"], [])
 
     def test_diff_rejects_either_invalid_input_without_output(self):
@@ -217,6 +219,8 @@ class PackTests(unittest.TestCase):
         self.assertEqual(result["old"], dict(name=self.archive.name, bytes=len(old), sha256=sha(old)))
         self.assertEqual(result["new"], dict(name=second.name, bytes=len(new), sha256=sha(new)))
         self.assertEqual(result["counts"], dict(added=1, removed=1, modified=1, unchanged=1))
+        self.assertEqual(result["groups"], [
+            dict(directory=".", presence="both", counts=result["counts"])])
         self.assertEqual(result["changes"], [
             dict(path="new.md", change="added", old_sha256=None, new_sha256=sha(b"move")),
             dict(path="old.md", change="removed", old_sha256=sha(b"move"), new_sha256=None),
@@ -224,6 +228,38 @@ class PackTests(unittest.TestCase):
         ])
         self.assertEqual(self.archive.read_bytes(), old)
         self.assertEqual(second.read_bytes(), new)
+
+    def test_diff_groups_by_first_directory_and_reconciles_counts(self):
+        def snapshot(name, files):
+            source = self.base / name
+            for path, content in files.items():
+                target = source / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            archive = self.base / (name + ".zip")
+            self.run_cli("pack", source, archive)
+            data = archive.read_bytes()
+            return [archive, f"--{name}-bytes", len(data), f"--{name}-sha256", sha(data)]
+
+        old = snapshot("old", {"root.md": b"a", "A/sub/x.md": b"1", "A/y.md": b"2",
+                               "B/a.txt": b"x", "旧/a.txt": b"1", "旧/sub/b.txt": b"2"})
+        new = snapshot("new", {"A/sub/x.md": b"3", "A/y.md": b"2", "B/b.txt": b"x",
+                               "新/sub/c.txt": b"3"})
+        result = json.loads(self.run_cli("diff", *old, *new))
+        self.assertEqual(result["groups"], [
+            dict(directory=".", presence="old_only",
+                 counts=dict(added=0, removed=1, modified=0, unchanged=0)),
+            dict(directory="A", presence="both",
+                 counts=dict(added=0, removed=0, modified=1, unchanged=1)),
+            dict(directory="B", presence="both",
+                 counts=dict(added=1, removed=1, modified=0, unchanged=0)),
+            dict(directory="新", presence="new_only",
+                 counts=dict(added=1, removed=0, modified=0, unchanged=0)),
+            dict(directory="旧", presence="old_only",
+                 counts=dict(added=0, removed=2, modified=0, unchanged=0)),
+        ])
+        for kind, total in result["counts"].items():
+            self.assertEqual(sum(group["counts"][kind] for group in result["groups"]), total)
 
     def test_rejects_unsafe_sources(self):
         for name in (".env", ".git", "credentials.json", "private.txt", "cookies.csv",
