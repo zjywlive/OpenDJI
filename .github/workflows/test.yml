@@ -28,3 +28,9 @@ jobs:
           python3 -m unittest discover -s apps/ant-compass -p 'test_*.py' -v
           python3 -m unittest discover -s apps/rf-motion -p 'test_*.py' -v
           python3 -m unittest discover -s apps/blackbox-viewer -p 'test_*.py' -v
+      - name: receiver and backup integration
+        run: |
+          make -C mods check-host
+          sh sdr/test_receiver.sh
+          python3 -m unittest discover -s tools/safe-restore -p 'test_*.py'
+          make -C extras/analg3n test

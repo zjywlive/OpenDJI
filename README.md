@@ -1,5 +1,7 @@
 # OpenDJI
 
+本地分支的[整合范围与离线验证](docs/integration.zh-CN.md)列出了接收、显示、录像和备份改动。[可选视频工具](extras/analg3n/README.md)由 AnalG3N 衍生，独立构建，沿用 GPL-3.0-or-later。原 OpenDJI 源码保留 MIT 声明。
+
 **Open-source research, ADB root tooling, on-device UI mod framework, and internal Sparrow2 5.8 GHz SDR stack for personally owned DJI Goggles N3 (`ZV300`) and Goggles 3 (`ZV902`).**
 
 > **Scope & Safety:** Strictly for **personally owned hardware**, **receive-only** RF operation (TXDFE register space is hard-blocked in software), and **interoperability/repair**. No DJI firmware binaries, proprietary tools, keys, or flight logs are included in this repository. See [`SECURITY.md`](SECURITY.md).
