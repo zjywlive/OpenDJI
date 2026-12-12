@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased · Recovery and recording
+
+- A streaming sequence break of unknown length or a gap across fields now requires a fresh vertical boundary before reporting a complete field.
+- Receiver snapshots expose the age of the last successful canvas write. The menu and offline report distinguish output stalls from loss of signal. Saved snapshots can be previewed with the host renderer.
+- AVI recording publishes the final file after indexing and closing. The backup tool can pack a prepared report directory, verify its contents and restore it to a new directory.
+
 ## Unreleased · Receiver and offline tools
 
 - AP8 can publish synchronized fields before a USB reply finishes. AUTO rotates on sustained sync loss. DIV and MRC now consider modulation quality.

@@ -10,16 +10,18 @@
 | SDR 接收 | [接收策略](../sdr/README.md#field-timing-and-video-status)支持 AP8 分块发布，AUTO 在 600 毫秒无同步场后轮换通道。DIV 优先参考调制质量，MRC 在两路不相干或强度悬殊时退回单路 |
 | 视频处理 | 以实际垂直同步和行同步判断有效场。修正 PAL 分块测试中 I/Q 偏移和末段遗漏。[独立解码器](../extras/analg3n/README.md)覆盖四种去隔行模式、彩色和时域降噪 |
 | 性能 | BOB 缩放分别优化宽屏和 4∶3 路径，逐字节对照 32 帧。[BBD1 回放](../extras/analg3n/REPLAY.zh-CN.md)分块读取，支持三线程和跨块间断标记 |
-| 应用层 | [ANALOG → SIGNAL → AP8 LATENCY](../mods/mods/analog-menu/README.md)保存 NORMAL 或 LOW。STATS 区分同步场、画布发布和停留画面。[离线报告](../tools/receiver-report/README.md)汇总已保存的状态快照 |
-| 录像与镜像 | [AVI](../extras/analg3n/DVR.zh-CN.md)等到首帧有效才创建文件。[本机 MJPEG 和 MP4](../extras/analg3n/tools/MIRROR.zh-CN.md)支持 OBS 浏览器源，停更一秒显示无信号。录像默认无音频，指定音频但缺轨时会保留暂存视频并报错 |
+| 应用层 | [ANALOG → SIGNAL → AP8 LATENCY](../mods/mods/analog-menu/README.md)保存 NORMAL 或 LOW。STATS 分别显示上一个同步场和最后一次成功发布画布距今的毫秒数。[离线报告](../tools/receiver-report/README.md)汇总已保存的状态快照 |
+| 录像与镜像 | [AVI](../extras/analg3n/DVR.zh-CN.md)在索引、文件头和关闭操作全部成功后才发布成片。[本机 MJPEG 和 MP4](../extras/analg3n/tools/MIRROR.zh-CN.md)支持 OBS 浏览器源，停更一秒显示无信号。录像默认无音频，指定音频但缺轨时会保留暂存视频并报错 |
 | 工程维护 | [CI](../.github/workflows/test.yml)复用主机回归入口，增加分集、矩阵 CSV、回放、灾备和离线报告检查。可选镜像测试另行运行 |
-| 备份与恢复 | [灾备工具](../tools/backup-audit/README.md)先校验外部摘要和内部清单，再按需向全新目录恢复并读回复核。[15 个来源的登记表](../tools/backup-audit/scope-2026-12-12.json)包含 6 个待归档来源 |
+| 备份与恢复 | [灾备工具](../tools/backup-audit/README.md)能将已脱敏的报告目录打包并回读。还原时先核对外部摘要和内部清单，再向全新目录写入并逐一复核。[15 个来源的登记表](../tools/backup-audit/scope-2026-12-12.json)包含 6 个待归档来源 |
 
 ### 怎样读测试结果
 
 - AP8 默认 NORMAL，每次完整响应最多发布一次。LOW 在 15.36 和 7.68 MSPS 下分别按 128 和 64 KiB 处理，每块约含 8.53 毫秒样本。合成 NTSC 响应共 767,303 字节，LOW 首次在读取 262,144 字节后发布，共两次。NORMAL 共一次。真实链路还有设备缓冲、USB 和显示延迟。
 - 运行 `sh sdr/run_quality.sh` 可复现 24 个合成场景。清晰信号与约四倍功率的白噪声交换通道时，DIV 和 MRC 回退均选对 210/210 个窗口。两路固定 90° 相差时合并 105/105 个窗口，窗口中途反相时回退 105/105 个。短窗质量是相位变化的相关性估计，其他调制或相关干扰仍可能误导选路。
-- TEST20 的连续 PAL 分成 200 个 4 毫秒窗口后，完成场数与整段解码一致，均为 39，最终像素完全相同。每取 4 毫秒再跳过 57 毫秒的另一个压力场景，两种策略均为 0 个完整场，当前仍无法恢复连续画面。
+- TEST20 的连续 PAL 分成 200 个 4 毫秒窗口后，完成场数与整段解码一致，均为 39，最终像素完全相同。每取 4 毫秒再跳过 57 毫秒的压力场景中，14 个窗口仅首窗覆盖场同步脉冲，缺样期间没有完整场。
+- TEST21 在同一合成信号的第 732 毫秒恢复连续输入。740 毫秒附近的脉冲用于重新定位，760 毫秒附近收到第一个完整同步场。已知和未知缺样长度时均用去约 28 毫秒的样本。该指标只对这组采样相位有效，未测设备延迟。
+- 模拟画布写入失败时，解调场可持续更新。同步场新鲜而画布超时 250 毫秒时显示 STALLED，从未成功写出时显示 NO CANVAS。旧版快照缺画布时间，只显示 SYNC。恢复成功发布后才重新显示 LIVE。
 
 ## 上游整合范围
 
