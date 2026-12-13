@@ -21,6 +21,7 @@ ODJI_DUMP_IQ16="$tmp/ntsc.iq" ODJI_DUMP_PAL_IQ16="$tmp/pal.iq" \
     ODJI_DUMP_PHASE="$tmp/ntsc.s8" ODJI_DUMP_PAL_PHASE="$tmp/pal.s8" "$tmp/cvbs"
 "${CC:-cc}" -O2 -Wall -Wextra analog_offline.c fm_cvbs_demod.c analog_routes.c -lm -o "$tmp/offline"
 python3 -B test_offline.py "$tmp/offline" "$tmp/ntsc.iq" "$tmp/ntsc.s8" "$tmp/pal.iq" "$tmp/pal.s8"
+python3 -B test_y4m.py "$tmp/offline" "$tmp/ntsc.iq" "$tmp/ntsc.s8" "$tmp/pal.iq" "$tmp/pal.s8"
 "${CC:-cc}" -O2 -Wall -Wextra test_rx_pipeline.c fm_cvbs_demod.c analog_routes.c -lm -o "$tmp/pipeline"
 mkdir "$tmp/status"
 "$tmp/pipeline" "$tmp/ntsc.iq" "$tmp/status" < "$tmp/ntsc.s8"

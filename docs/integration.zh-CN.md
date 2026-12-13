@@ -19,7 +19,7 @@
 
 | 你手里的数据 | 可以做什么 |
 |---|---|
-| HOST16、HOST8 或 AP8 采样 | [分块回放](../sdr/OFFLINE.zh-CN.md)导出最后一个完整同步场。未同步时不会写黑图占用文件名 |
+| HOST16、HOST16RAW、HOST8 或 AP8 采样 | [分块回放](../sdr/OFFLINE.zh-CN.md)默认导出最后一个完整同步场，使用 `--y4m` 可将所有有效场保存为连续视频。全程无同步时不生成文件 |
 | 本机持续更新的 analog.status | [限时记录](../tools/receiver-report/README.md#限时记录本机状态)生成接收时间线，分开显示文件停更、同步丢失和画布停更 |
 | 本机 OSDR 画布或有符号 8 位相位流 | [按帧分段录像](../extras/analg3n/DVR.zh-CN.md#按帧分段)逐段生成带索引的 AVI，后续写入失败可保留已完成的片段。[分段巡检](../extras/analg3n/DVR.zh-CN.md#只读检查分段)列出缺段、截断和损坏的帧索引 |
 | 一组接收试验 CSV | [试验对比](../tools/receiver-report/README.md)按路由和天线逐项列出画布更新、停更、错配和缺失读数。来自不同试验的行独立判断 |

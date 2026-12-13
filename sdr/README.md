@@ -16,7 +16,7 @@ See [`../findings/sdr/sparrow2-architecture.md`](../findings/sdr/sparrow2-archit
 | `fm_cvbs_demod.c` / `.h`, `test_fm_cvbs.c` | E3T Linux / Host | Freestanding NTSC/PAL FM-CVBS demodulator + synthetic 5.8 GHz FPV VTX host test suite (live-verified on real `5805 MHz` NTSC VTX); also hosts the `host8` int8 and `ap8` phase front-ends. NTSC and PAL chroma (PAL swinging burst), capture-gap staging (`fm_cvbs_reset_line()`), short-dropout repair and VBI blanking. `ODJI_DUMP_CVBS` / `ODJI_DUMP_IQ16` write the NTSC composite / FM I/Q for an external TX; `ODJI_DUMP_PAL_CVBS` / `ODJI_DUMP_PAL_IQ16` write the same for the PAL 625i/50 test image. |
 | `fm_s8_ap.h` / `tools/gen_atan_lut.py` | Sparrow2 AP / Host | Clean-room fixed-point FM-S8 discriminator: 256-entry `atan` LUT, `127` codes ≈ π rad; generated table, host accuracy/antisymmetry test. |
 | `analog_routes.c` / `.h`, `test_analog_routes.c` | E3T Linux / Host | Antenna/route mapping for **all 24 modes** (AUTO, 4 singles, 6 pairs x MIMO/DIV/COMBINE and ANT2+ANT3 MRC, raw `0xNN`/`div:0xNN` specs), N3/G3 chain scan and pair tables, per-frame diversity selector, sign-aligned combiner, shared pair statistics. |
-| `analog_offline.c` | Host PC | Offline decoder for `host16`/`host8`/`ap8` captures → PPM (companion to the RAW route and `s2_usb3_ctl`). |
+| `analog_offline.c` | Host PC | Offline decoder for `host16`/`host16raw`/`host8`/`ap8` captures → PPM still or Y4M video. |
 | `analog_matrix.sh` | Host PC | Live route × antenna matrix runner: writes `analog.cmd`, reads `analog.status`, and emits a CSV for N3/G3. |
 | `analog_ctl.sh` | Host PC | One-line toggle helper: `route`, `antenna`, `scan`, `mode`, `status`, `matrix`. |
 | `s2_usb3_ctl.c` | E3T Linux (ARM64) | Static `usbfs` CLI (`ping`, `tune`, `bw`, `scan`, `iq <outfile> [len] [cfg] [ant] [sfc]`, `stream`, `streamraw`, `demods8`, `ant`, `antsurvey`, `hold`, `swap`, `restore`, `bench`, `r32`, `w32`). |
@@ -226,7 +226,11 @@ analog_offline ap8/host16 smoke: OK
 ```
 
 [Offline replay](OFFLINE.zh-CN.md) reads bounded sample blocks and exports
-the last synchronized field. Existing outputs are preserved. The terminal
+the last synchronized field as a PPM by default. With a leading `--y4m`,
+each accepted field becomes one progressive 640×480 frame at the nominal
+PAL (50 fps) or NTSC (60000/1001 fps) rate. Unsynchronized gaps are skipped,
+so the video may be shorter than the capture. Mixed-standard video is rejected.
+Existing outputs are preserved. The terminal
 reports both decoder wraps (`fields`) and synchronized completions (`synced`).
 A capture with no synchronized completion exits without creating a picture.
 The MRC estimator updates on each 1,048,576-pair window.
@@ -239,6 +243,7 @@ Example for each capture format
 
 ```sh
 ./sdr/analog_offline host16 capture_5805MHz.iq ntsc.ppm
+./sdr/analog_offline --y4m host16 capture_5805MHz.iq video.y4m
 ./sdr/analog_offline host16 pal_iq16.bin pal.ppm 15360000 0   # PAL from ODJI_DUMP_PAL_IQ16
 ./sdr/analog_offline host8  capture.iq8 host8.ppm 7680000
 ./sdr/analog_offline ap8    capture.s8  ap8.ppm 15360000
